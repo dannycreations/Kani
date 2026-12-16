@@ -3,7 +3,7 @@ mod queue;
 mod settings;
 
 use std::{
-  sync::{mpsc, Arc, Mutex, OnceLock},
+  sync::{Arc, Mutex},
   thread,
 };
 
@@ -21,10 +21,7 @@ use gpui_kit::{
 };
 use rfd::{MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
 
-use crate::{
-  core::queue::AppState,
-  ffmpeg::{kill_all_children, AudioSettings},
-};
+use crate::{core::queue::AppState, ffmpeg::kill_all_children};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppTab {
@@ -35,17 +32,13 @@ pub enum AppTab {
 pub struct RenderApp {
   pub(super) state: Arc<Mutex<AppState>>,
   pub(super) selected_job_id: Option<usize>,
-  pub(super) expanded_job_id: Option<usize>,
+  pub(super) expanded_job: Option<(usize, Vec<Entity<InputState>>)>,
   pub(super) active_tab: AppTab,
-  pub(super) item_inputs: Vec<(usize, Vec<Entity<InputState>>)>,
   pub(super) ffmpeg_path_state: Entity<InputState>,
   pub(super) parallel_jobs_state: Entity<InputState>,
 }
 
-static ACTIVE_STATE: OnceLock<Arc<Mutex<AppState>>> = OnceLock::new();
-
 pub fn confirm_action(title: &str, description: &str) -> bool {
-  let (tx, rx) = mpsc::channel();
   let title = title.to_string();
   let description = description.to_string();
   thread::spawn(move || {
@@ -55,26 +48,19 @@ pub fn confirm_action(title: &str, description: &str) -> bool {
       .set_buttons(MessageButtons::YesNo)
       .set_level(MessageLevel::Warning)
       .show();
-    let _ = tx.send(matches!(result, MessageDialogResult::Yes));
-  });
-  rx.recv().unwrap_or(true)
+    matches!(result, MessageDialogResult::Yes)
+  })
+  .join()
+  .unwrap_or(true)
 }
 
-pub fn confirm_quit() -> bool {
-  let is_rendering = ACTIVE_STATE
-    .get()
-    .and_then(|state| state.lock().ok())
-    .map(|state| state.is_running)
-    .unwrap_or(false);
-
-  if is_rendering {
-    confirm_action(
+pub fn confirm_quit(state: &Mutex<AppState>) -> bool {
+  let is_rendering = state.lock().map(|s| s.is_running).unwrap_or(false);
+  !is_rendering
+    || confirm_action(
       "Confirm Exit",
       "Rendering is in progress. Are you sure you want to quit?",
     )
-  } else {
-    true
-  }
 }
 
 pub(super) fn blur_on_click_outside(
@@ -91,12 +77,21 @@ pub(super) fn blur_on_click_outside(
 }
 
 impl RenderApp {
-  pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-    let state = Arc::new(Mutex::new(AppState::new()));
-    let _ = ACTIVE_STATE.set(Arc::clone(&state));
+  pub fn new(
+    state: Arc<Mutex<AppState>>,
+    window: &mut Window,
+    cx: &mut Context<Self>,
+  ) -> Self {
+    let (default_ffmpeg, default_jobs) = {
+      let guard = state.lock().unwrap();
+      (
+        guard.ffmpeg_path.to_string(),
+        guard.parallel_jobs.to_string(),
+      )
+    };
 
     let ffmpeg_path_state =
-      cx.new(|cx| InputState::new(window, cx).default_value("ffmpeg"));
+      cx.new(|cx| InputState::new(window, cx).default_value(default_ffmpeg));
 
     cx.subscribe(&ffmpeg_path_state, move |this, entity, event, cx| {
       if let InputEvent::Change = event {
@@ -108,7 +103,7 @@ impl RenderApp {
     .detach();
 
     let parallel_jobs_state =
-      cx.new(|cx| InputState::new(window, cx).default_value("2"));
+      cx.new(|cx| InputState::new(window, cx).default_value(default_jobs));
 
     cx.subscribe(&parallel_jobs_state, move |this, entity, event, cx| {
       if let InputEvent::Change = event {
@@ -126,69 +121,53 @@ impl RenderApp {
     Self {
       state,
       selected_job_id: None,
-      expanded_job_id: None,
+      expanded_job: None,
       active_tab: AppTab::Queue,
-      item_inputs: Vec::new(),
       ffmpeg_path_state,
       parallel_jobs_state,
     }
   }
 
-  pub(super) fn get_inputs(
+  pub(super) fn is_expanded(&self, id: usize) -> bool {
+    matches!(self.expanded_job, Some((expanded_id, _)) if expanded_id == id)
+  }
+
+  pub(super) fn expanded_inputs(
     &self,
     id: usize,
-  ) -> Option<&Vec<Entity<InputState>>> {
+  ) -> Option<&[Entity<InputState>]> {
     self
-      .item_inputs
-      .iter()
-      .find(|(job_id, _)| *job_id == id)
-      .map(|(_, inputs)| inputs)
+      .expanded_job
+      .as_ref()
+      .filter(|(expanded_id, _)| *expanded_id == id)
+      .map(|(_, inputs)| inputs.as_slice())
   }
 
-  pub(super) fn remove_inputs(&mut self, id: usize) {
-    self.item_inputs.retain(|(job_id, _)| *job_id != id);
-  }
-
-  pub(super) fn rebuild_input_states(
+  pub(super) fn expand_job(
     &mut self,
     id: usize,
     window: &mut Window,
     cx: &mut Context<Self>,
   ) {
-    self.remove_inputs(id);
-    let settings = {
+    let tracks = {
       let state = self.state.lock().unwrap();
-      state.item(id).map(|item| item.settings.clone())
+      let Some(item) = state.item(id) else {
+        return;
+      };
+      item.settings.tracks.clone()
     };
-    if let Some(settings) = settings {
-      self.ensure_input_states(id, &settings, window, cx);
-    }
-  }
 
-  pub(super) fn ensure_input_states(
-    &mut self,
-    id: usize,
-    settings: &AudioSettings,
-    window: &mut Window,
-    cx: &mut Context<Self>,
-  ) {
-    if self.get_inputs(id).is_some() {
-      return;
-    }
-
-    let mut inputs = Vec::new();
-
-    for (track_idx, track_config) in settings.tracks.iter().enumerate() {
-      let offset = track_config.offset;
+    let mut inputs = Vec::with_capacity(tracks.len());
+    for (track_idx, track_config) in tracks.iter().enumerate() {
       let input_state = cx.new(|cx| {
-        InputState::new(window, cx).default_value(format!("{:.0}", offset))
+        InputState::new(window, cx)
+          .default_value(format!("{:.0}", track_config.offset))
       });
 
-      // Subscribe to input changes/blur
       cx.subscribe_in(
         &input_state,
         window,
-        move |this, input_entity, event, _window, cx| match event {
+        move |this, input_entity, event, window, cx| match event {
           InputEvent::Change => {
             let val_str = input_entity.read(cx).value();
             if let Ok(val) = val_str.parse::<f32>() {
@@ -203,27 +182,19 @@ impl RenderApp {
             }
           }
           InputEvent::Blur | InputEvent::PressEnter { .. } => {
-            let mut current_offset = offset;
-            {
+            let current_offset = {
               let state = this.state.lock().unwrap();
-              if let Some(item) = state.item(id) {
-                if let Some(tc) = item.settings.tracks.get(track_idx) {
-                  current_offset = tc.offset;
-                }
-              }
+              state
+                .item(id)
+                .and_then(|item| item.settings.tracks.get(track_idx))
+                .map(|tc| tc.offset)
+            };
+            if let Some(current_offset) = current_offset {
+              input_entity.update(cx, |input, cx| {
+                input.set_value(format!("{:.0}", current_offset), window, cx);
+              });
+              cx.notify();
             }
-            if let Some(inputs) = this.get_inputs(id) {
-              if let Some(input) = inputs.get(track_idx) {
-                input.update(cx, |input, cx| {
-                  input.set_value(
-                    format!("{:.0}", current_offset),
-                    _window,
-                    cx,
-                  );
-                });
-              }
-            }
-            cx.notify();
           }
           _ => {}
         },
@@ -233,7 +204,7 @@ impl RenderApp {
       inputs.push(input_state);
     }
 
-    self.item_inputs.push((id, inputs));
+    self.expanded_job = Some((id, inputs));
   }
 }
 
@@ -251,14 +222,15 @@ impl Render for RenderApp {
   ) -> impl IntoElement {
     let state = self.state.lock().unwrap();
     let is_running = state.is_running;
-    let view = cx.entity().downgrade();
 
     // Only the visible tab is built; the queue panel alone walks every item.
     let panel = match self.active_tab {
-      AppTab::Queue => self.render_queue_panel(window, &state, &view, cx),
-      AppTab::Settings => self
-        .render_settings_panel(is_running, state.enable_parallel, &view)
+      AppTab::Queue => self
+        .render_queue_panel(window, &state, cx)
         .into_any_element(),
+      AppTab::Settings => {
+        self.render_settings_panel(&state, cx).into_any_element()
+      }
     };
 
     let status_indicator = if is_running {
@@ -283,33 +255,19 @@ impl Render for RenderApp {
                 Tab::new()
                   .label("Queue")
                   .selected(self.active_tab == AppTab::Queue)
-                  .on_click({
-                    let view = view.clone();
-                    move |_, _, cx| {
-                      if let Some(view) = view.upgrade() {
-                        view.update(cx, |this, cx| {
-                          this.active_tab = AppTab::Queue;
-                          cx.notify();
-                        });
-                      }
-                    }
-                  }),
+                  .on_click(cx.listener(|this, _, _, cx| {
+                    this.active_tab = AppTab::Queue;
+                    cx.notify();
+                  })),
               )
               .child(
                 Tab::new()
                   .label("Settings")
                   .selected(self.active_tab == AppTab::Settings)
-                  .on_click({
-                    let view = view.clone();
-                    move |_, _, cx| {
-                      if let Some(view) = view.upgrade() {
-                        view.update(cx, |this, cx| {
-                          this.active_tab = AppTab::Settings;
-                          cx.notify();
-                        });
-                      }
-                    }
-                  }),
+                  .on_click(cx.listener(|this, _, _, cx| {
+                    this.active_tab = AppTab::Settings;
+                    cx.notify();
+                  })),
               ),
           )
           .child(status_indicator),

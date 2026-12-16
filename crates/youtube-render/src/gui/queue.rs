@@ -1,4 +1,4 @@
-use std::{collections::HashSet, fs, path::Path, sync::Arc, time::Duration};
+use std::{fs, path::Path, sync::Arc, time::Duration};
 
 use gpui_kit::{
   component::{
@@ -12,7 +12,7 @@ use gpui_kit::{
   },
   div,
   prelude::*,
-  px, AnyElement, AsyncApp, Context, Entity, FontWeight, IntoElement,
+  px, AsyncApp, AsyncWindowContext, Context, Entity, FontWeight, IntoElement,
   ParentElement, SharedString, Styled, WeakEntity, Window,
 };
 use rfd::FileDialog;
@@ -22,7 +22,7 @@ use crate::{
     assets::IconName,
     queue::{AppState, QueueItem, QueueItemStatus},
   },
-  ffmpeg::{AudioSettings, Preset},
+  ffmpeg::{settings::TrackConfig, AudioSettings, Preset},
   gui::{blur_on_click_outside, confirm_action, RenderApp},
 };
 
@@ -31,9 +31,8 @@ impl RenderApp {
     &self,
     window: &Window,
     state: &AppState,
-    view: &WeakEntity<Self>,
     cx: &mut Context<Self>,
-  ) -> AnyElement {
+  ) -> impl IntoElement {
     let is_running = state.is_running;
     let use_two_columns = window.viewport_size().width > px(600.0);
 
@@ -43,156 +42,121 @@ impl RenderApp {
         .icon(IconName::Stop)
         .compact()
         .tooltip("Stop")
-        .on_click({
-          let view = view.clone();
-          move |_, _, cx| {
-            if confirm_action(
-              "Confirm Stop",
-              "Rendering is currently in progress. Are you sure you want to stop?",
-            ) {
-              if let Some(view) = view.upgrade() {
-                view.update(cx, |this, cx| {
-                  this.state.lock().unwrap().stop();
-                  cx.notify();
-                });
-              }
-            }
+        .on_click(cx.listener(|this, _, _, cx| {
+          if confirm_action(
+            "Confirm Stop",
+            "Rendering is currently in progress. Are you sure you want to stop?",
+          ) {
+            this.state.lock().unwrap().stop();
+            cx.notify();
           }
-        })
+        }))
     } else {
-      let has_pending = state.queue.iter().any(|item| item.status.is_pending());
       Button::new("start")
         .success()
         .icon(IconName::Play)
         .compact()
         .tooltip("Start")
-        .disabled(!has_pending)
-        .on_click({
-          let view = view.clone();
-          move |_, _, cx| {
-            let view_weak = view.clone();
-            if let Some(view) = view.upgrade() {
-              view.update(cx, |this, cx| {
-                AppState::start(&this.state);
+        .disabled(!state.has_pending())
+        .on_click(cx.listener(|this, _, _, cx| {
+          AppState::start(&this.state);
 
-                // Spawn a timer loop to refresh the window while running
-                let state_clone = Arc::clone(&this.state);
-                cx.spawn(|_, cx: &mut AsyncApp| {
-                  let cx = cx.clone();
-                  async move {
-                    loop {
-                      let (is_running, active_id) = {
-                        let state = state_clone.lock().unwrap();
-                        let active_id =
-                          state.active_processes.last().map(|(id, _)| *id);
-                        (state.is_running, active_id)
-                      };
+          // Poll state until rendering stops so progress updates smoothly.
+          let state_clone = Arc::clone(&this.state);
+          cx.spawn(move |view: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let mut cx = cx.clone();
+            async move {
+              let mut last_auto_selected = None;
+              loop {
+                let (is_running, active_id) = {
+                  let state = state_clone.lock().unwrap();
+                  let active_id =
+                    state.active_processes.last().map(|(id, _)| *id);
+                  (state.is_running, active_id)
+                };
 
-                      cx.update(|cx| {
-                        if let Some(view) = view_weak.upgrade() {
-                          view.update(cx, |this, cx| {
-                            if let Some(id) = active_id {
-                              if this.selected_job_id != Some(id) {
-                                this.selected_job_id = Some(id);
-                                cx.notify();
-                              }
-                            }
-                          });
-                        }
-                        cx.refresh_windows();
-                      });
-
-                      if !is_running {
-                        break;
+                if view
+                  .update(&mut cx, |this, cx| {
+                    if let Some(id) = active_id {
+                      if last_auto_selected != Some(id) {
+                        this.selected_job_id = Some(id);
+                        last_auto_selected = Some(id);
                       }
-                      cx.background_executor()
-                        .timer(Duration::from_millis(100))
-                        .await;
                     }
-                  }
-                })
-                .detach();
+                    cx.notify();
+                  })
+                  .is_err()
+                {
+                  break;
+                }
 
-                cx.notify();
-              });
+                if !is_running {
+                  break;
+                }
+                cx.background_executor()
+                  .timer(Duration::from_millis(100))
+                  .await;
+              }
             }
-          }
-        })
+          })
+          .detach();
+
+          cx.notify();
+        }))
     };
 
     let add_files_btn = Button::new("add_files")
       .icon(IconName::Plus)
       .compact()
       .tooltip("Add Video Files")
-      .on_click({
-        let view = view.clone();
-        move |_, _, cx| {
-          let view = view.clone();
-          cx.spawn(|cx: &mut AsyncApp| {
-            let cx = cx.clone();
-            async move {
-              let files = FileDialog::new()
-                .add_filter(
-                  "Video Files",
-                  &["mkv", "mp4", "avi", "mov", "webm", "flv"],
-                )
-                .pick_files();
-              if let Some(files) = files {
-                cx.update(|cx| {
-                  if let Some(view) = view.upgrade() {
-                    view.update(cx, |this, cx| {
-                      let mut state = this.state.lock().unwrap();
-                      for file in files {
-                        state.add_file(file.to_string_lossy().to_string());
-                      }
-                      cx.notify();
-                    });
-                  }
-                });
+      .on_click(cx.listener(|_, _, _, cx| {
+        cx.spawn(move |view: WeakEntity<Self>, cx: &mut AsyncApp| {
+          let mut cx = cx.clone();
+          async move {
+            let Some(files) = FileDialog::new()
+              .add_filter(
+                "Video Files",
+                &["mkv", "mp4", "avi", "mov", "webm", "flv"],
+              )
+              .pick_files()
+            else {
+              return;
+            };
+            let _ = view.update(&mut cx, |this, cx| {
+              let mut state = this.state.lock().unwrap();
+              for file in files {
+                state.add_file(file.to_string_lossy().into_owned());
               }
-            }
-          })
-          .detach();
-        }
-      });
+              cx.notify();
+            });
+          }
+        })
+        .detach();
+      }));
 
-    let has_completed = state
-      .queue
-      .iter()
-      .any(|item| matches!(item.status, QueueItemStatus::Completed));
+    let has_finished = state.queue.iter().any(|item| item.status.is_finished());
 
     let clear_completed_btn = Button::new("clear_completed")
       .warning()
       .icon(IconName::Check)
       .compact()
       .tooltip("Clear Completed")
-      .disabled(!has_completed)
-      .on_click({
-        let view = view.clone();
-        move |_, _, cx| {
-          if let Some(view) = view.upgrade() {
-            view.update(cx, |this, cx| {
-              let queue_ids: HashSet<usize> = {
-                let mut state = this.state.lock().unwrap();
-                state.clear_completed();
-                state.queue.iter().map(|item| item.id).collect()
-              };
-              this.item_inputs.retain(|(id, _)| queue_ids.contains(id));
-              if let Some(expanded_id) = this.expanded_job_id {
-                if !queue_ids.contains(&expanded_id) {
-                  this.expanded_job_id = None;
-                }
-              }
-              if let Some(selected_id) = this.selected_job_id {
-                if !queue_ids.contains(&selected_id) {
-                  this.selected_job_id = None;
-                }
-              }
-              cx.notify();
-            });
+      .disabled(!has_finished)
+      .on_click(cx.listener(|this, _, _, cx| {
+        let mut state = this.state.lock().unwrap();
+        state.clear_completed();
+        if let Some((expanded_id, _)) = &this.expanded_job {
+          if state.item(*expanded_id).is_none() {
+            this.expanded_job = None;
           }
         }
-      });
+        if let Some(selected_id) = this.selected_job_id {
+          if state.item(selected_id).is_none() {
+            this.selected_job_id = None;
+          }
+        }
+        cx.notify();
+      }));
 
     let clear_all_btn = Button::new("clear_all")
       .danger()
@@ -200,38 +164,19 @@ impl RenderApp {
       .compact()
       .tooltip("Clear All")
       .disabled(state.queue.is_empty())
-      .on_click({
-        let view = view.clone();
-        move |_, _, cx| {
-          if let Some(view) = view.upgrade() {
-            view.update(cx, |this, cx| {
-              this.state.lock().unwrap().clear_all();
-              this.item_inputs.clear();
-              this.expanded_job_id = None;
-              this.selected_job_id = None;
-              cx.notify();
-            });
-          }
-        }
-      });
+      .on_click(cx.listener(|this, _, _, cx| {
+        this.state.lock().unwrap().clear_all();
+        this.expanded_job = None;
+        this.selected_job_id = None;
+        cx.notify();
+      }));
 
-    let mut queue_items_elements = Vec::new();
-    if state.queue.is_empty() {
-      queue_items_elements.push(
-        div()
-          .text_color(cx.theme().muted_foreground)
-          .child("Queue is empty. Add video files to begin.")
-          .into_any_element(),
+    let queue_len = state.queue.len();
+    let mut queue_items = Vec::with_capacity(queue_len);
+    for (item_idx, item) in state.queue.iter().enumerate() {
+      queue_items.push(
+        self.render_queue_item(item, item_idx, queue_len, is_running, cx),
       );
-    } else {
-      let queue_len = state.queue.len();
-      for (item_idx, item) in state.queue.iter().enumerate() {
-        queue_items_elements.push(
-          self
-            .render_queue_item(item, item_idx, queue_len, is_running, view, cx)
-            .into_any_element(),
-        );
-      }
     }
 
     let left_col = v_flex()
@@ -257,49 +202,39 @@ impl RenderApp {
           .flex_1()
           .overflow_y_scrollbar()
           .gap_2()
-          .children(queue_items_elements),
+          .when(queue_items.is_empty(), |this| {
+            this.child(
+              div()
+                .text_color(cx.theme().muted_foreground)
+                .child("Queue is empty. Add video files to begin."),
+            )
+          })
+          .children(queue_items),
       );
 
-    let right_col = self.render_logs_panel(self.selected_job_id, state, cx);
+    let right_col = self.render_logs_panel(state, cx);
 
-    if use_two_columns {
-      div()
-        .flex()
-        .flex_row()
-        .w_full()
-        .flex_grow(1.0)
-        .h_full()
-        .gap_4()
-        .child(div().flex().flex_col().flex_1().h_full().child(left_col))
-        .child(div().flex().flex_col().flex_1().h_full().child(right_col))
-        .into_any_element()
+    let (container, left_wrap, right_wrap) = if use_two_columns {
+      (
+        h_flex(),
+        v_flex().flex_1().h_full(),
+        v_flex().flex_1().h_full(),
+      )
     } else {
-      div()
-        .flex()
-        .flex_col()
-        .w_full()
-        .flex_grow(1.0)
-        .h_full()
-        .gap_4()
-        .child(
-          div()
-            .flex()
-            .flex_col()
-            .w_full()
-            .h(px(250.0))
-            .child(left_col),
-        )
-        .child(
-          div()
-            .flex()
-            .flex_col()
-            .w_full()
-            .flex_grow(1.0)
-            .h_full()
-            .child(right_col),
-        )
-        .into_any_element()
-    }
+      (
+        v_flex(),
+        v_flex().w_full().h(px(250.0)),
+        v_flex().w_full().flex_grow(1.0).h_full(),
+      )
+    };
+
+    container
+      .w_full()
+      .flex_grow(1.0)
+      .h_full()
+      .gap_4()
+      .child(left_wrap.child(left_col))
+      .child(right_wrap.child(right_col))
   }
 
   fn swap_tracks(
@@ -318,22 +253,21 @@ impl RenderApp {
         }
       }
     }
-    self.rebuild_input_states(id, window, cx);
+    self.expand_job(id, window, cx);
     cx.notify();
   }
 
-  pub(super) fn render_queue_item(
+  fn render_queue_item(
     &self,
     item: &QueueItem,
     item_idx: usize,
     queue_len: usize,
     is_running: bool,
-    view: &WeakEntity<Self>,
     cx: &mut Context<Self>,
   ) -> impl IntoElement {
     let id = item.id;
     let is_selected = self.selected_job_id == Some(id);
-    let is_expanded = self.expanded_job_id == Some(id);
+    let is_expanded = self.is_expanded(id);
     let is_first = item_idx == 0;
     let is_last = item_idx + 1 == queue_len;
 
@@ -343,17 +277,14 @@ impl RenderApp {
       .unwrap_or(&item.input_path);
     let display_name = format!("{}. {}", item_idx + 1, filename);
 
-    let item_view = view.clone();
-    let item_view_click = view.clone();
-
-    let item_settings_panel = self.render_queue_item_settings(
+    let header_actions = self.render_queue_item_header_actions(
       item,
       is_expanded,
-      is_running,
-      &item_view,
+      is_first,
+      is_last,
       cx,
     );
-
+    let settings_panel = self.render_queue_item_settings(item, is_running, cx);
     let progress_panel = self.render_queue_item_progress(item, cx);
 
     v_flex()
@@ -381,35 +312,23 @@ impl RenderApp {
               .flex_1()
               .text_sm()
               .child(display_name)
-              .on_click(move |_, _, cx| {
-                if let Some(view) = item_view_click.upgrade() {
-                  view.update(cx, |this, cx| {
-                    this.selected_job_id = Some(id);
-                    cx.notify();
-                  });
-                }
-              }),
+              .on_click(cx.listener(move |this, _, _, cx| {
+                this.selected_job_id = Some(id);
+                cx.notify();
+              })),
           )
-          .child(self.render_queue_item_header_actions(
-            item,
-            is_expanded,
-            is_first,
-            is_last,
-            &item_view,
-            cx,
-          )),
+          .child(header_actions),
       )
-      .when_some(item_settings_panel, |this, panel| this.child(panel))
+      .when_some(settings_panel, |this, panel| this.child(panel))
       .when_some(progress_panel, |this, panel| this.child(panel))
   }
 
   fn render_preset_row(
     &self,
     id: usize,
-    current_preset_idx: usize,
     item_settings: &AudioSettings,
     controls_disabled: bool,
-    item_view: &WeakEntity<Self>,
+    cx: &mut Context<Self>,
   ) -> impl IntoElement {
     let mut presets = h_flex()
       .gap_2()
@@ -417,50 +336,44 @@ impl RenderApp {
       .child(div().text_xs().child("Preset:"));
 
     for (preset_idx, preset) in Preset::builtins().iter().enumerate() {
-      let is_active_preset = current_preset_idx == preset_idx;
-      let preset_name = preset.name.to_string();
-      let item_view_preset = item_view.clone();
+      let preset_settings = AudioSettings::from_preset(preset);
+      let is_active_preset = *item_settings == preset_settings;
       presets = presets.child(
-        Button::new(SharedString::from(format!(
-          "preset_{}_{}",
-          id, preset_idx
-        )))
-        .label(preset_name)
-        .compact()
-        .when(is_active_preset, |b| b.primary())
-        .disabled(controls_disabled)
-        .on_click(move |_, window, cx| {
-          if let Some(view) = item_view_preset.upgrade() {
-            view.update(cx, |this, cx| {
-              let new_settings =
-                AudioSettings::from_preset(&Preset::builtins()[preset_idx]);
+        Button::new(SharedString::from(format!("preset_{id}_{preset_idx}")))
+          .label(preset.name)
+          .compact()
+          .when(is_active_preset, |b| b.primary())
+          .disabled(controls_disabled)
+          .on_click(cx.listener(move |this, _, window, cx| {
+            {
               let mut state = this.state.lock().unwrap();
               if let Some(item) = state.item_mut(id) {
-                item.preset_index = preset_idx;
-                item.settings = new_settings.clone();
+                item.settings =
+                  AudioSettings::from_preset(&Preset::builtins()[preset_idx]);
               }
-              drop(state);
-
-              // Rebuild inputs for the new preset's track layout
-              this.remove_inputs(id);
-              this.ensure_input_states(id, &new_settings, window, cx);
-              cx.notify();
-            });
-          }
-        }),
+            }
+            this.expand_job(id, window, cx);
+            cx.notify();
+          })),
       );
     }
 
-    // Export button
-    let settings_for_export = item_settings.clone();
-    let export_btn = Button::new(SharedString::from(format!("export_{}", id)))
+    let export_btn = Button::new(SharedString::from(format!("export_{id}")))
       .icon(IconName::ExternalLink)
       .compact()
       .tooltip("Export Preset")
       .disabled(controls_disabled)
-      .on_click(move |_, _, cx| {
-        let ini_content = settings_for_export.to_ini();
-        cx.spawn(|_: &mut AsyncApp| async move {
+      .on_click(cx.listener(move |this, _, _, cx| {
+        let Some(ini_content) = this
+          .state
+          .lock()
+          .unwrap()
+          .item(id)
+          .map(|item| item.settings.to_ini())
+        else {
+          return;
+        };
+        cx.spawn(move |_, _: &mut AsyncApp| async move {
           let file = FileDialog::new()
             .add_filter("INI files", &["ini"])
             .set_file_name("preset.ini")
@@ -470,52 +383,48 @@ impl RenderApp {
           }
         })
         .detach();
-      });
+      }));
 
-    // Import button
-    let item_view_import = item_view.clone();
-    let import_btn = Button::new(SharedString::from(format!("import_{}", id)))
+    let import_btn = Button::new(SharedString::from(format!("import_{id}")))
       .icon(IconName::FolderOpen)
       .compact()
       .tooltip("Import Preset")
       .disabled(controls_disabled)
-      .on_click(move |_, _, cx| {
-        let view = item_view_import.clone();
-        cx.spawn(move |cx: &mut AsyncApp| {
-          let cx = cx.clone();
-          async move {
-            let file = FileDialog::new()
-              .add_filter("INI files", &["ini"])
-              .pick_file();
-            let Some(path) = file else { return };
-            let Ok(content) = fs::read_to_string(&path) else {
-              return;
-            };
-            let Ok(new_settings) = AudioSettings::from_ini(&content) else {
-              return;
-            };
-            cx.update(|cx| {
-              if let Some(view) = view.upgrade() {
-                view.update(cx, |this, cx| {
-                  {
-                    let mut state = this.state.lock().unwrap();
-                    if let Some(item) = state.item_mut(id) {
-                      item.settings = new_settings;
-                    }
+      .on_click(cx.listener(move |_, _, window, cx| {
+        cx.spawn_in(
+          window,
+          move |view: WeakEntity<Self>, cx: &mut AsyncWindowContext| {
+            let mut cx = cx.clone();
+            async move {
+              let Some(file) = FileDialog::new()
+                .add_filter("INI files", &["ini"])
+                .pick_file()
+              else {
+                return;
+              };
+              let Ok(content) = fs::read_to_string(&file) else {
+                return;
+              };
+              let Ok(new_settings) = AudioSettings::from_ini(&content) else {
+                return;
+              };
+              let _ = view.update_in(&mut cx, |this, window, cx| {
+                {
+                  let mut state = this.state.lock().unwrap();
+                  if let Some(item) = state.item_mut(id) {
+                    item.settings = new_settings;
                   }
-                  // Invalidate inputs and collapse panel so they are recreated on next expand
-                  this.remove_inputs(id);
-                  if this.expanded_job_id == Some(id) {
-                    this.expanded_job_id = None;
-                  }
-                  cx.notify();
-                });
-              }
-            });
-          }
-        })
+                }
+                if this.is_expanded(id) {
+                  this.expand_job(id, window, cx);
+                }
+                cx.notify();
+              });
+            }
+          },
+        )
         .detach();
-      });
+      }));
 
     presets.child(export_btn).child(import_btn)
   }
@@ -523,18 +432,16 @@ impl RenderApp {
   fn render_track_list(
     &self,
     id: usize,
-    item_settings: &AudioSettings,
+    tracks: &[TrackConfig],
     controls_disabled: bool,
     inputs: &[Entity<InputState>],
-    item_view: &WeakEntity<Self>,
+    cx: &mut Context<Self>,
   ) -> impl IntoElement {
-    let track_count = item_settings.tracks.len();
+    let track_count = tracks.len();
     let mut tracks_container = v_flex().gap_1();
-    for (track_idx, track_config) in item_settings.tracks.iter().enumerate() {
+    for (track_idx, track_config) in tracks.iter().enumerate() {
       let is_first = track_idx == 0;
-      let is_last = track_idx == track_count - 1;
-      let item_view_track_up = item_view.clone();
-      let item_view_track_down = item_view.clone();
+      let is_last = track_idx + 1 == track_count;
 
       let mut row = h_flex().gap_2().items_center().child(
         div().w(px(180.0)).text_xs().child(format!(
@@ -544,56 +451,39 @@ impl RenderApp {
       );
 
       if let Some(track_input) = inputs.get(track_idx) {
-        let blur_on_click_outside = blur_on_click_outside(track_input.clone());
         row = row.child(
           div()
-            .id(SharedString::from(format!(
-              "track_input_{}_{}",
-              id, track_idx
-            )))
+            .id(SharedString::from(format!("track_input_{id}_{track_idx}")))
             .w(px(50.0))
             .child(Input::new(track_input).disabled(controls_disabled))
-            .on_mouse_down_out(blur_on_click_outside),
+            .on_mouse_down_out(blur_on_click_outside(track_input.clone())),
         );
       }
 
       row = row
         .child(
-          Button::new(SharedString::from(format!(
-            "track_up_{}_{}",
-            id, track_idx
-          )))
-          .icon(IconName::ArrowUp)
-          .compact()
-          .tooltip("Move Track Up")
-          .disabled(controls_disabled || is_first)
-          .on_click(move |_, window, cx| {
-            if track_idx == 0 {
-              return;
-            }
-            if let Some(view) = item_view_track_up.upgrade() {
-              view.update(cx, |this, cx| {
+          Button::new(SharedString::from(format!("track_up_{id}_{track_idx}")))
+            .icon(IconName::ArrowUp)
+            .compact()
+            .tooltip("Move Track Up")
+            .disabled(controls_disabled || is_first)
+            .on_click(cx.listener(move |this, _, window, cx| {
+              if track_idx > 0 {
                 this.swap_tracks(id, track_idx, track_idx - 1, window, cx);
-              });
-            }
-          }),
+              }
+            })),
         )
         .child(
           Button::new(SharedString::from(format!(
-            "track_down_{}_{}",
-            id, track_idx
+            "track_down_{id}_{track_idx}"
           )))
           .icon(IconName::ArrowDown)
           .compact()
           .tooltip("Move Track Down")
           .disabled(controls_disabled || is_last)
-          .on_click(move |_, window, cx| {
-            if let Some(view) = item_view_track_down.upgrade() {
-              view.update(cx, |this, cx| {
-                this.swap_tracks(id, track_idx, track_idx + 1, window, cx);
-              });
-            }
-          }),
+          .on_click(cx.listener(move |this, _, window, cx| {
+            this.swap_tracks(id, track_idx, track_idx + 1, window, cx);
+          })),
         );
 
       tracks_container = tracks_container.child(row);
@@ -604,40 +494,23 @@ impl RenderApp {
   fn render_queue_item_settings(
     &self,
     item: &QueueItem,
-    is_expanded: bool,
     is_running: bool,
-    item_view: &WeakEntity<Self>,
     cx: &mut Context<Self>,
-  ) -> Option<AnyElement> {
-    if !is_expanded {
-      return None;
-    }
-
+  ) -> Option<impl IntoElement> {
     let id = item.id;
-    let item_settings = item.settings.clone();
-    let item_preset_index = item.preset_index;
-    // Inputs are built when the panel expands; skip the panel if they are gone.
-    let inputs = self.get_inputs(id)?;
-    let single_track = item_settings.single_track;
+    let inputs = self.expanded_inputs(id)?;
+    let single_track = item.settings.single_track;
     let controls_disabled = is_running || !item.status.is_pending();
 
-    let preset_row = self.render_preset_row(
-      id,
-      item_preset_index,
-      &item_settings,
-      controls_disabled,
-      item_view,
-    );
-
+    let preset_row =
+      self.render_preset_row(id, &item.settings, controls_disabled, cx);
     let tracks_container = self.render_track_list(
       id,
-      &item_settings,
+      &item.settings.tracks,
       controls_disabled,
       inputs,
-      item_view,
+      cx,
     );
-
-    let item_view_cb = item_view.clone();
 
     Some(
       v_flex()
@@ -653,50 +526,36 @@ impl RenderApp {
             .checked(single_track)
             .label("Single Audio Track (Loudnorm Only)")
             .disabled(controls_disabled)
-            .on_click(move |checked, _, cx| {
-              if let Some(view) = item_view_cb.upgrade() {
-                view.update(cx, |this, cx| {
-                  let mut state = this.state.lock().unwrap();
-                  if let Some(item) = state.item_mut(id) {
-                    item.settings.single_track = *checked;
-                  }
-                  cx.notify();
-                });
+            .on_click(cx.listener(move |this, checked, _, cx| {
+              let mut state = this.state.lock().unwrap();
+              if let Some(item) = state.item_mut(id) {
+                item.settings.single_track = *checked;
               }
-            }),
+              cx.notify();
+            })),
         )
-        .when(!single_track, |this| this.child(tracks_container))
-        .into_any_element(),
+        .when(!single_track, |this| this.child(tracks_container)),
     )
   }
 
   fn render_queue_item_status(
     &self,
-    item: &QueueItem,
-    cx: &mut Context<Self>,
+    status: &QueueItemStatus,
+    cx: &Context<Self>,
   ) -> impl IntoElement {
-    match &item.status {
-      QueueItemStatus::Pending => div()
-        .text_color(cx.theme().warning)
-        .text_xs()
-        .child("Pending"),
-      QueueItemStatus::Processing { step, percent, .. } => div()
-        .text_color(cx.theme().info)
-        .text_xs()
-        .child(format!("{} ({:.0}%)", &**step, percent * 100.0)),
-      QueueItemStatus::Completed => div()
-        .text_color(cx.theme().success)
-        .text_xs()
-        .child("Completed"),
-      QueueItemStatus::Failed(_) => div()
-        .text_color(cx.theme().danger)
-        .text_xs()
-        .child("Failed"),
-      QueueItemStatus::Cancelled => div()
-        .text_color(cx.theme().muted_foreground)
-        .text_xs()
-        .child("Cancelled"),
-    }
+    let (color, text): (_, SharedString) = match status {
+      QueueItemStatus::Pending => (cx.theme().warning, "Pending".into()),
+      QueueItemStatus::Processing { step, percent, .. } => (
+        cx.theme().info,
+        format!("{} ({:.0}%)", step, percent * 100.0).into(),
+      ),
+      QueueItemStatus::Completed => (cx.theme().success, "Completed".into()),
+      QueueItemStatus::Failed(_) => (cx.theme().danger, "Failed".into()),
+      QueueItemStatus::Cancelled => {
+        (cx.theme().muted_foreground, "Cancelled".into())
+      }
+    };
+    div().text_color(color).text_xs().child(text)
   }
 
   fn render_queue_item_header_actions(
@@ -705,22 +564,15 @@ impl RenderApp {
     is_expanded: bool,
     is_first: bool,
     is_last: bool,
-    item_view: &WeakEntity<Self>,
     cx: &mut Context<Self>,
   ) -> impl IntoElement {
     let id = item.id;
-    let item_settings = item.settings.clone();
     let is_pending = item.status.is_pending();
-
-    let view_for_up = item_view.clone();
-    let view_for_down = item_view.clone();
-    let view_for_toggle = item_view.clone();
-    let view_for_remove = item_view.clone();
 
     h_flex()
       .gap_2()
       .items_center()
-      .child(self.render_queue_item_status(item, cx))
+      .child(self.render_queue_item_status(&item.status, cx))
       .when(is_pending, |this| {
         this
           .child(
@@ -729,14 +581,10 @@ impl RenderApp {
               .compact()
               .tooltip("Move Up")
               .disabled(is_first)
-              .on_click(move |_, _, cx| {
-                if let Some(view) = view_for_up.upgrade() {
-                  view.update(cx, |this, cx| {
-                    this.state.lock().unwrap().move_item(id, -1);
-                    cx.notify();
-                  });
-                }
-              }),
+              .on_click(cx.listener(move |this, _, _, cx| {
+                this.state.lock().unwrap().move_item(id, -1);
+                cx.notify();
+              })),
           )
           .child(
             Button::new(("down", id))
@@ -744,14 +592,10 @@ impl RenderApp {
               .compact()
               .tooltip("Move Down")
               .disabled(is_last)
-              .on_click(move |_, _, cx| {
-                if let Some(view) = view_for_down.upgrade() {
-                  view.update(cx, |this, cx| {
-                    this.state.lock().unwrap().move_item(id, 1);
-                    cx.notify();
-                  });
-                }
-              }),
+              .on_click(cx.listener(move |this, _, _, cx| {
+                this.state.lock().unwrap().move_item(id, 1);
+                cx.notify();
+              })),
           )
       })
       .child(
@@ -767,20 +611,14 @@ impl RenderApp {
           } else {
             "Settings"
           })
-          .on_click(move |_, window, cx| {
-            if let Some(view) = view_for_toggle.upgrade() {
-              view.update(cx, |this, cx| {
-                if this.expanded_job_id == Some(id) {
-                  this.expanded_job_id = None;
-                } else {
-                  let settings = item_settings.clone();
-                  this.ensure_input_states(id, &settings, window, cx);
-                  this.expanded_job_id = Some(id);
-                }
-                cx.notify();
-              });
+          .on_click(cx.listener(move |this, _, window, cx| {
+            if this.is_expanded(id) {
+              this.expanded_job = None;
+            } else {
+              this.expand_job(id, window, cx);
             }
-          }),
+            cx.notify();
+          })),
       )
       .child(
         Button::new(("remove", id))
@@ -788,82 +626,67 @@ impl RenderApp {
           .icon(IconName::Delete)
           .compact()
           .tooltip("Delete")
-          .on_click(move |_, _, cx| {
-            if let Some(view) = view_for_remove.upgrade() {
-              let is_active = {
-                let state = view.read(cx).state.lock().unwrap();
-                state.is_job_active(id)
-              };
-
-              let should_remove = if is_active {
-                confirm_action(
-                  "Confirm Delete",
-                  "This video is currently being rendered. Are you sure you want to delete it?",
-                )
-              } else {
-                true
-              };
-
-              if should_remove {
-                view.update(cx, |this, cx| {
-                  this.state.lock().unwrap().remove_item(id);
-                  if this.selected_job_id == Some(id) {
-                    this.selected_job_id = None;
-                  }
-                  if this.expanded_job_id == Some(id) {
-                    this.expanded_job_id = None;
-                  }
-                  this.remove_inputs(id);
-                  cx.notify();
-                });
+          .on_click(cx.listener(move |this, _, _, cx| {
+            let is_active = this.state.lock().unwrap().is_job_active(id);
+            let should_remove = !is_active
+              || confirm_action(
+                "Confirm Delete",
+                "This video is currently being rendered. Are you sure you want to delete it?",
+              );
+            if should_remove {
+              this.state.lock().unwrap().remove_item(id);
+              if this.selected_job_id == Some(id) {
+                this.selected_job_id = None;
               }
+              if this.is_expanded(id) {
+                this.expanded_job = None;
+              }
+              cx.notify();
             }
-          }),
+          })),
       )
   }
 
   fn render_queue_item_progress(
     &self,
     item: &QueueItem,
-    cx: &mut Context<Self>,
-  ) -> Option<AnyElement> {
-    match &item.status {
-      QueueItemStatus::Processing {
-        percent,
-        speed,
-        time_str,
-        ..
-      } => {
-        let percent = *percent;
-        Some(
-          v_flex()
-            .mt_2()
-            .gap_1()
-            .child(
-              Progress::new(("progress", item.id))
-                .bg(cx.theme().info)
-                .value(percent * 100.0),
-            )
+    cx: &Context<Self>,
+  ) -> Option<impl IntoElement> {
+    let QueueItemStatus::Processing {
+      percent,
+      speed,
+      time_str,
+      ..
+    } = &item.status
+    else {
+      return None;
+    };
+    let speed = speed.as_deref().filter(|s| !s.is_empty());
+    let time_str = time_str.as_deref().filter(|s| !s.is_empty());
+
+    Some(
+      v_flex()
+        .mt_2()
+        .gap_1()
+        .child(
+          Progress::new(("progress", item.id))
+            .bg(cx.theme().info)
+            .value(*percent * 100.0),
+        )
+        .child(
+          h_flex()
+            .justify_end()
+            .text_xs()
+            .text_color(cx.theme().muted_foreground)
             .child(
               h_flex()
-                .justify_end()
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .child(
-                  h_flex()
-                    .gap_2()
-                    .when(!speed.is_empty(), |this| {
-                      this.child(format!("Speed: {}", &**speed))
-                    })
-                    .when(!time_str.is_empty(), |this| {
-                      this.child(format!("Time: {}", &**time_str))
-                    }),
-                ),
-            )
-            .into_any_element(),
-        )
-      }
-      _ => None,
-    }
+                .gap_2()
+                .when_some(speed, |this, s| this.child(format!("Speed: {}", s)))
+                .when_some(time_str, |this, t| {
+                  this.child(format!("Time: {}", t))
+                }),
+            ),
+        ),
+    )
   }
 }

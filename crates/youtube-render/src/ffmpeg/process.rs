@@ -5,7 +5,10 @@ use std::{
   path::Path,
   process::{Child, Command, Stdio},
   str::from_utf8,
-  sync::{mpsc::Sender, Arc, LazyLock, Mutex, OnceLock},
+  sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, LazyLock, Mutex, OnceLock,
+  },
   thread,
 };
 
@@ -13,11 +16,10 @@ use anyhow::{anyhow, Result};
 
 use crate::ffmpeg::{
   progress::{
-    FfmpegParser, JobProgress, LoudnormResult, ProgressInfo, StepType,
-    VolumeType,
+    self, JobProgress, LoudnormResult, ProgressInfo, StepType, VolumeType,
   },
   settings::RenderSettings,
-  track::{AudioRenderer, TrackStats},
+  track::{self, TrackStats},
   DEFAULT_CUSTOM_VFLAGS, DEFAULT_LOUDNORM_CONFIG,
 };
 
@@ -25,13 +27,17 @@ use crate::ffmpeg::{
 #[path = "process_test.rs"]
 mod process_test;
 
-const MIX_STEP_NUM: usize = 1;
-
 struct Step<'a> {
   kind: StepType,
   number: usize,
   total: usize,
-  progress: &'a Sender<JobProgress>,
+  on_progress: &'a (dyn Fn(JobProgress) + Send + Sync),
+}
+
+impl Step<'_> {
+  fn log(&self, line: impl Into<Arc<str>>) {
+    (self.on_progress)(JobProgress::Log(line.into()));
+  }
 }
 
 type SharedChild = Arc<Mutex<Option<Child>>>;
@@ -54,6 +60,7 @@ fn deregister_child(handle: &SharedChild) {
 fn kill_child(slot: &mut Option<Child>) {
   if let Some(mut child) = slot.take() {
     let _ = child.kill();
+    let _ = child.wait();
   }
 }
 
@@ -78,6 +85,7 @@ impl Drop for ChildRegistrationGuard {
 
 pub struct RenderProcess {
   child_handle: Arc<Mutex<Option<Child>>>,
+  cancelled: AtomicBool,
 }
 
 impl Drop for RenderProcess {
@@ -90,10 +98,12 @@ impl RenderProcess {
   pub fn new() -> Self {
     Self {
       child_handle: Arc::new(Mutex::new(None)),
+      cancelled: AtomicBool::new(false),
     }
   }
 
   pub fn cancel(&self) {
+    self.cancelled.store(true, Ordering::SeqCst);
     // `Drop` calls this, so a poisoned lock must not panic a second time.
     if let Ok(mut slot) = self.child_handle.lock() {
       kill_child(&mut slot);
@@ -105,60 +115,54 @@ impl RenderProcess {
     ffmpeg_path: &str,
     args: &[String],
     step: StepType,
-    tx: &Sender<JobProgress>,
+    on_progress: &(dyn Fn(JobProgress) + Send + Sync),
     on_line: &mut dyn FnMut(&str),
   ) -> Result<()> {
-    let mut cmd = Command::new(ffmpeg_path);
-    cmd
+    if self.cancelled.load(Ordering::SeqCst) {
+      return Err(anyhow!("Job was cancelled."));
+    }
+
+    let mut child = Command::new(ffmpeg_path)
       .args(args)
       // Ask ffmpeg for structured progress reports on stdout.
       .args(["-progress", "-"])
       .stdout(Stdio::piped())
-      .stderr(Stdio::piped());
+      .stderr(Stdio::piped())
+      .spawn()
+      .map_err(|e| {
+        anyhow!(
+          "Failed to start ffmpeg: {}. Check if ffmpeg is in your PATH.",
+          e
+        )
+      })?;
 
-    let child = cmd.spawn().map_err(|e| {
-      anyhow!(
-        "Failed to start ffmpeg: {}. Check if ffmpeg is in your PATH.",
-        e
-      )
-    })?;
+    let stdout_pipe = child
+      .stdout
+      .take()
+      .ok_or_else(|| anyhow!("Failed to open stdout pipe."))?;
+    let stderr_pipe = child
+      .stderr
+      .take()
+      .ok_or_else(|| anyhow!("Failed to open stderr pipe."))?;
 
-    // Keep track of child so it can be cancelled
     {
       let mut lock = self.child_handle.lock().unwrap();
+      if self.cancelled.load(Ordering::SeqCst) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(anyhow!("Job was cancelled."));
+      }
       *lock = Some(child);
     }
 
-    // Register with global active children
     register_child(Arc::clone(&self.child_handle));
     let _guard = ChildRegistrationGuard(Arc::clone(&self.child_handle));
 
-    // Fetch stderr and stdout as child is running
-    let (stdout_pipe, stderr_pipe) = {
-      let mut lock = self.child_handle.lock().unwrap();
-      let child_ref = lock
-        .as_mut()
-        .ok_or_else(|| anyhow!("Job was cancelled before execution."))?;
-      let stdout = child_ref
-        .stdout
-        .take()
-        .ok_or_else(|| anyhow!("Failed to open stdout pipe."))?;
-      let stderr = child_ref
-        .stderr
-        .take()
-        .ok_or_else(|| anyhow!("Failed to open stderr pipe."))?;
-      (stdout, stderr)
-    };
-
-    // ffmpeg reports the media duration once on stderr; the stdout reader needs it
-    // to turn timestamps into a percentage.
-    let duration = Arc::new(OnceLock::<f32>::new());
-    let stdout_thread = {
-      let duration = Arc::clone(&duration);
-      let tx = tx.clone();
-      let step = step.clone();
-
-      thread::spawn(move || {
+    // ffmpeg reports the media duration once on stderr; the stdout reader needs
+    // it to turn timestamps into a percentage.
+    let duration = OnceLock::<f32>::new();
+    thread::scope(|s| {
+      s.spawn(|| {
         let reader = BufReader::new(stdout_pipe);
         let mut progress_info = ProgressInfo::default();
 
@@ -180,61 +184,52 @@ impl RenderProcess {
             _ => 0.0,
           };
 
-          let _ = tx.send(JobProgress::Progress {
-            step: step.clone(),
+          on_progress(JobProgress::Progress {
+            step,
             percent,
             speed: progress_info.speed.clone(),
             time_str: progress_info.out_time.clone(),
           });
         }
-      })
-    };
+      });
 
-    let mut reader = BufReader::new(stderr_pipe);
-    let mut buf = Vec::new();
+      let mut reader = BufReader::new(stderr_pipe);
+      let mut buf = Vec::new();
 
-    loop {
-      buf.clear();
-      // Read until either a newline '\n' or carriage return '\r' is encountered.
-      // This is crucial because ffmpeg outputs volume detection lines and errors ending in '\n' or '\r'.
-      let bytes_read = match reader.read_until(b'\n', &mut buf) {
-        Ok(0) => break, // EOF
-        Ok(n) => n,
-        Err(_) => break, // process killed or closed pipe
-      };
+      loop {
+        buf.clear();
+        // Read lines terminated by '\n' or '\r' (used by volume detection and progress output).
+        let bytes_read = match reader.read_until(b'\n', &mut buf) {
+          Ok(0) => break,
+          Ok(n) => n,
+          Err(_) => break,
+        };
 
-      // Split the read chunk by carriage return '\r' in case multiple lines are bundled
-      let chunk = match from_utf8(&buf[..bytes_read]) {
-        Ok(s) => Cow::Borrowed(s),
-        Err(_) => String::from_utf8_lossy(&buf[..bytes_read]),
-      };
-      for line in chunk.split('\r') {
-        if line.is_empty() {
-          continue;
-        }
+        let chunk = match from_utf8(&buf[..bytes_read]) {
+          Ok(s) => Cow::Borrowed(s),
+          Err(_) => String::from_utf8_lossy(&buf[..bytes_read]),
+        };
+        for line in chunk.split('\r') {
+          if line.is_empty() {
+            continue;
+          }
 
-        on_line(line);
+          on_line(line);
 
-        if duration.get().is_none() {
-          if let Some(d) = FfmpegParser::parse_duration(line) {
-            let _ = duration.set(d);
+          if duration.get().is_none() {
+            if let Some(d) = progress::parse_duration(line) {
+              let _ = duration.set(d);
+            }
           }
         }
       }
-    }
+    });
 
-    // Wait for stdout parsing thread to finish
-    let _ = stdout_thread.join();
-
-    // Wait for process completion
-    let status = {
-      let mut lock = self.child_handle.lock().unwrap();
-      if let Some(mut child) = lock.take() {
-        child.wait()?
-      } else {
-        return Err(anyhow!("Job was cancelled."));
-      }
+    let child = self.child_handle.lock().unwrap().take();
+    let Some(mut child) = child else {
+      return Err(anyhow!("Job was cancelled."));
     };
+    let status = child.wait()?;
 
     if !status.success() {
       return Err(anyhow!(
@@ -253,22 +248,17 @@ impl RenderProcess {
     step: &Step,
     on_line: &mut dyn FnMut(&str),
   ) -> Result<()> {
-    let _ = step.progress.send(JobProgress::Starting(step.kind.clone()));
-    let _ = step.progress.send(JobProgress::Log(Arc::from(format!(
+    (step.on_progress)(JobProgress::Starting(step.kind));
+    step.log(format!(
       "Starting Step [{}/{}]: {}...",
       step.number,
       step.total,
       step.kind.name()
-    ))));
+    ));
 
     self
-      .run_command(ffmpeg_path, args, step.kind.clone(), step.progress, on_line)
-      .inspect_err(|e| {
-        let _ = step.progress.send(JobProgress::Failed(Arc::from(format!(
-          "Step {} Failed: {}",
-          step.number, e
-        ))));
-      })
+      .run_command(ffmpeg_path, args, step.kind, step.on_progress, on_line)
+      .map_err(|e| anyhow!("Step {} Failed: {}", step.number, e))
   }
 
   fn run_mix_computation(
@@ -280,7 +270,6 @@ impl RenderProcess {
     let audio_tracks = &settings.audio.tracks;
     let track_count = audio_tracks.len();
 
-    // Build volumedetect filter chain dynamically from preset tracks
     let filter = audio_tracks
       .iter()
       .enumerate()
@@ -304,7 +293,7 @@ impl RenderProcess {
 
     let mut track_stats = vec![TrackStats::default(); track_count];
     self.run_step(&settings.ffmpeg_path, &mix_args, step, &mut |line| {
-      let Some(info) = FfmpegParser::parse_volume_detect(line) else {
+      let Some(info) = progress::parse_volume_detect(line) else {
         return;
       };
       let Some(stats) = track_stats.get_mut(info.track_index) else {
@@ -316,42 +305,38 @@ impl RenderProcess {
       }
     })?;
 
-    // Print parsed values
     let show_db = |value: Option<f32>| {
       value.map_or_else(|| "-".to_owned(), |v| format!("{:.1} dBFS", v))
     };
     for (i, stats) in track_stats.iter().enumerate() {
-      let name = &audio_tracks[i].name;
-      let _ = step.progress.send(JobProgress::Log(Arc::from(format!(
+      step.log(format!(
         "  {}  mean: {}   peak: {}",
-        name,
+        audio_tracks[i].name,
         show_db(stats.mean),
         show_db(stats.peak)
-      ))));
+      ));
     }
 
     if let Some(computed) =
-      AudioRenderer::compute_mix_volumes(&settings.audio, &track_stats)
+      track::compute_mix_volumes(&settings.audio, &track_stats)
     {
-      let _ = step
-        .progress
-        .send(JobProgress::Log(Arc::from("Computed volume adjustments:")));
+      step.log("Computed volume adjustments:");
       for ((vol, stats), track) in
         computed.iter().zip(&track_stats).zip(audio_tracks)
       {
         let Some(mean) = stats.mean else { continue };
-        let _ = step.progress.send(JobProgress::Log(Arc::from(format!(
-          "  {:<9} {:.1}dB  →  {:.1} dBFS mean",
+        step.log(format!(
+          "  {:<9} {:.1}dB  ->  {:.1} dBFS mean",
           &*track.name,
           vol,
           mean + vol
-        ))));
+        ));
       }
       Ok(computed)
     } else {
-      let _ = step.progress.send(JobProgress::Log(Arc::from(
+      step.log(
         "Warning: track levels unreadable; falling back to 0dB adjustments",
-      )));
+      );
       Ok(vec![0.0; track_count])
     }
   }
@@ -364,7 +349,7 @@ impl RenderProcess {
     step: &Step,
   ) -> Result<LoudnormResult> {
     let mut analysis_args = vec!["-i".to_string(), input_file.to_string()];
-    AudioRenderer::append_filter_args(
+    track::append_filter_args(
       &mut analysis_args,
       &settings.audio.tracks,
       volumes,
@@ -394,20 +379,15 @@ impl RenderProcess {
         ];
         for (key, slot) in slots {
           if slot.is_none() {
-            *slot = FfmpegParser::extract_loudnorm_val(line, key);
+            *slot = progress::extract_loudnorm_val(line, key);
           }
         }
       },
     )?;
 
-    const UNREADABLE: &str =
-      "Failed to parse loudnorm JSON output from ffmpeg.";
     let require = |value: Option<f32>| -> Result<f32> {
       value.ok_or_else(|| {
-        let _ = step
-          .progress
-          .send(JobProgress::Failed(Arc::from(UNREADABLE)));
-        anyhow!(UNREADABLE)
+        anyhow!("Failed to parse loudnorm JSON output from ffmpeg.")
       })
     };
 
@@ -430,7 +410,7 @@ impl RenderProcess {
       if !unit.is_empty() {
         let _ = write!(entry, " {unit}");
       }
-      let _ = step.progress.send(JobProgress::Log(Arc::from(entry)));
+      step.log(entry);
     }
 
     Ok(res)
@@ -447,7 +427,7 @@ impl RenderProcess {
   ) -> Result<()> {
     let mut encode_args =
       vec!["-y".to_string(), "-i".to_string(), input_file.to_string()];
-    AudioRenderer::append_filter_args(
+    track::append_filter_args(
       &mut encode_args,
       &settings.audio.tracks,
       volumes,
@@ -462,12 +442,7 @@ impl RenderProcess {
     encode_args.push(output_file.to_string());
 
     self.run_step(&settings.ffmpeg_path, &encode_args, step, &mut |_| {})?;
-
-    let _ = step.progress.send(JobProgress::Log(Arc::from(format!(
-      "Output at {}",
-      output_file
-    ))));
-    let _ = step.progress.send(JobProgress::Completed);
+    step.log(format!("Output at {}", output_file));
 
     Ok(())
   }
@@ -477,45 +452,50 @@ impl RenderProcess {
     input_file: &str,
     output_file: &str,
     settings: &RenderSettings,
-    tx: Sender<JobProgress>,
+    on_progress: &(dyn Fn(JobProgress) + Send + Sync),
+  ) -> Result<()> {
+    let res =
+      self.execute_inner(input_file, output_file, settings, on_progress);
+    if let Err(ref err) = res {
+      on_progress(JobProgress::Failed(Arc::from(err.to_string())));
+    }
+    res
+  }
+
+  fn execute_inner(
+    &self,
+    input_file: &str,
+    output_file: &str,
+    settings: &RenderSettings,
+    on_progress: &(dyn Fn(JobProgress) + Send + Sync),
   ) -> Result<()> {
     if !Path::new(input_file).exists() {
-      let _ = tx.send(JobProgress::Failed(Arc::from(format!(
-        "Input file not found: {}",
-        input_file
-      ))));
-      return Err(anyhow!("Input file not found"));
+      return Err(anyhow!("Input file not found: {}", input_file));
     }
 
     let single_track = settings.audio.single_track;
-    let total_steps = if single_track { 2 } else { 3 };
-    let analysis_number = if single_track { MIX_STEP_NUM } else { 2 };
-
-    let mix_step = Step {
-      kind: StepType::MixComputation,
-      number: MIX_STEP_NUM,
-      total: total_steps,
-      progress: &tx,
-    };
-    let analysis_step = Step {
-      kind: StepType::AudioAnalysis,
-      number: analysis_number,
-      total: total_steps,
-      progress: &tx,
-    };
-    let encode_step = Step {
-      kind: StepType::VideoEncoding,
-      number: analysis_number + 1,
-      total: total_steps,
-      progress: &tx,
-    };
+    let total = if single_track { 2 } else { 3 };
+    let mut number = 1;
 
     let volumes = if single_track {
       None
     } else {
-      Some(self.run_mix_computation(input_file, settings, &mix_step)?)
+      let step = Step {
+        kind: StepType::MixComputation,
+        number,
+        total,
+        on_progress,
+      };
+      number += 1;
+      Some(self.run_mix_computation(input_file, settings, &step)?)
     };
 
+    let analysis_step = Step {
+      kind: StepType::AudioAnalysis,
+      number,
+      total,
+      on_progress,
+    };
     let loudnorm_res = self.run_audio_analysis(
       input_file,
       settings,
@@ -523,6 +503,12 @@ impl RenderProcess {
       &analysis_step,
     )?;
 
+    let encode_step = Step {
+      kind: StepType::VideoEncoding,
+      number: number + 1,
+      total,
+      on_progress,
+    };
     self.run_video_encoding(
       input_file,
       output_file,
@@ -532,6 +518,7 @@ impl RenderProcess {
       &encode_step,
     )?;
 
+    on_progress(JobProgress::Completed);
     Ok(())
   }
 }

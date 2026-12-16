@@ -7,37 +7,42 @@ use gpui_kit::{component::IconNamed, AssetSource, SharedString};
 #[path = "assets_test.rs"]
 mod assets_test;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum IconName {
-  Settings,
-  ChevronUp,
-  ArrowUp,
-  ArrowDown,
-  Delete,
-  ExternalLink,
-  FolderOpen,
-  Check,
-  Plus,
-  Play,
-  Stop,
+macro_rules! define_icons {
+  ($($variant:ident => $file:literal),* $(,)?) => {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum IconName {
+      $($variant,)*
+    }
+
+    impl IconName {
+      pub fn path(self) -> &'static str {
+        match self {
+          $(Self::$variant => concat!("icons/", $file),)*
+        }
+      }
+    }
+
+    static ICON_BYTES: &[(IconName, &[u8])] = &[
+      $((
+        IconName::$variant,
+        include_bytes!(concat!("../../assets/icons/", $file)).as_slice(),
+      ),)*
+    ];
+  };
 }
 
-impl IconName {
-  pub fn path(self) -> &'static str {
-    match self {
-      Self::Settings => "icons/settings.svg",
-      Self::ChevronUp => "icons/chevron-up.svg",
-      Self::ArrowUp => "icons/arrow-up.svg",
-      Self::ArrowDown => "icons/arrow-down.svg",
-      Self::Delete => "icons/delete.svg",
-      Self::ExternalLink => "icons/external-link.svg",
-      Self::FolderOpen => "icons/folder-open.svg",
-      Self::Check => "icons/check.svg",
-      Self::Plus => "icons/plus.svg",
-      Self::Play => "icons/play.svg",
-      Self::Stop => "icons/stop.svg",
-    }
-  }
+define_icons! {
+  Settings => "settings.svg",
+  ChevronUp => "chevron-up.svg",
+  ArrowUp => "arrow-up.svg",
+  ArrowDown => "arrow-down.svg",
+  Delete => "delete.svg",
+  ExternalLink => "external-link.svg",
+  FolderOpen => "folder-open.svg",
+  Check => "check.svg",
+  Plus => "plus.svg",
+  Play => "play.svg",
+  Stop => "stop.svg",
 }
 
 impl IconNamed for IconName {
@@ -45,53 +50,6 @@ impl IconNamed for IconName {
     SharedString::from(self.path())
   }
 }
-
-static ICON_BYTES: &[(IconName, &[u8])] = &[
-  (
-    IconName::Settings,
-    include_bytes!("../../assets/icons/settings.svg").as_slice(),
-  ),
-  (
-    IconName::ChevronUp,
-    include_bytes!("../../assets/icons/chevron-up.svg").as_slice(),
-  ),
-  (
-    IconName::ArrowUp,
-    include_bytes!("../../assets/icons/arrow-up.svg").as_slice(),
-  ),
-  (
-    IconName::ArrowDown,
-    include_bytes!("../../assets/icons/arrow-down.svg").as_slice(),
-  ),
-  (
-    IconName::Delete,
-    include_bytes!("../../assets/icons/delete.svg").as_slice(),
-  ),
-  (
-    IconName::ExternalLink,
-    include_bytes!("../../assets/icons/external-link.svg").as_slice(),
-  ),
-  (
-    IconName::FolderOpen,
-    include_bytes!("../../assets/icons/folder-open.svg").as_slice(),
-  ),
-  (
-    IconName::Check,
-    include_bytes!("../../assets/icons/check.svg").as_slice(),
-  ),
-  (
-    IconName::Plus,
-    include_bytes!("../../assets/icons/plus.svg").as_slice(),
-  ),
-  (
-    IconName::Play,
-    include_bytes!("../../assets/icons/play.svg").as_slice(),
-  ),
-  (
-    IconName::Stop,
-    include_bytes!("../../assets/icons/stop.svg").as_slice(),
-  ),
-];
 
 pub struct EmbedAssets;
 
@@ -109,7 +67,7 @@ impl AssetSource for EmbedAssets {
     Ok(
       ICON_BYTES
         .iter()
-        .map(|(icon, _)| SharedString::from(icon.path()))
+        .map(|(icon, _)| IconNamed::path(*icon))
         .collect(),
     )
   }

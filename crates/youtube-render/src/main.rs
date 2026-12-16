@@ -2,10 +2,11 @@ mod core;
 mod ffmpeg;
 mod gui;
 
-use core::assets::EmbedAssets;
+use core::{assets::EmbedAssets, queue::AppState};
 use std::{
   panic::{set_hook, take_hook},
   process::exit,
+  sync::{Arc, Mutex},
 };
 
 use ffmpeg::kill_all_children;
@@ -24,9 +25,12 @@ fn main() {
     default_hook(info);
   }));
 
+  let state = Arc::new(Mutex::new(AppState::new()));
+
   // Set up ctrlc handler to ensure cleanup on termination signals
+  let ctrlc_state = Arc::clone(&state);
   let _ = ctrlc::set_handler(move || {
-    if confirm_quit() {
+    if confirm_quit(&ctrlc_state) {
       kill_all_children();
       exit(130);
     }
@@ -49,10 +53,12 @@ fn main() {
       ..Default::default()
     };
 
-    cx.open_window(options, |window, cx| {
-      let view = cx.new(|cx| RenderApp::new(window, cx));
+    let window_state = Arc::clone(&state);
+    cx.open_window(options, move |window, cx| {
+      let close_state = Arc::clone(&window_state);
+      let view = cx.new(|cx| RenderApp::new(window_state, window, cx));
 
-      window.on_window_should_close(cx, move |_, _| confirm_quit());
+      window.on_window_should_close(cx, move |_, _| confirm_quit(&close_state));
 
       cx.new(|cx| Root::new(view, window, cx))
     })

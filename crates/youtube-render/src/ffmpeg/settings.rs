@@ -1,8 +1,8 @@
-use std::{fmt::Write as _, sync::Arc};
+use std::{collections::BTreeMap, fmt::Write as _, sync::Arc};
 
 use anyhow::{anyhow, Result};
 
-use crate::ffmpeg::{ini::IniDocument, preset::Preset};
+use crate::ffmpeg::preset::Preset;
 
 #[cfg(test)]
 #[path = "settings_test.rs"]
@@ -19,6 +19,13 @@ pub struct TrackConfig {
 pub struct AudioSettings {
   pub single_track: bool,
   pub tracks: Vec<TrackConfig>,
+}
+
+#[derive(Default)]
+struct PartialTrack<'a> {
+  name: Option<&'a str>,
+  index: Option<&'a str>,
+  offset: Option<&'a str>,
 }
 
 impl AudioSettings {
@@ -55,31 +62,81 @@ impl AudioSettings {
   }
 
   pub fn from_ini(content: &str) -> Result<Self> {
-    let doc = IniDocument::parse(content);
-    let single_track = doc.get("audio", "single_track") == Some("true");
+    enum Section {
+      Audio,
+      Track(usize),
+      Other,
+    }
+
+    let mut section = Section::Other;
+    let mut single_track = false;
+    let mut raw_tracks = BTreeMap::<usize, PartialTrack<'_>>::new();
+
+    for line in content.lines() {
+      let line = line.trim();
+      if line.is_empty() || line.starts_with(';') || line.starts_with('#') {
+        continue;
+      }
+
+      if let Some(name) =
+        line.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
+      {
+        let name = name.trim();
+        section = if name == "audio" {
+          Section::Audio
+        } else if let Some(n) =
+          name.strip_prefix("track.").and_then(|s| s.parse().ok())
+        {
+          Section::Track(n)
+        } else {
+          Section::Other
+        };
+        continue;
+      }
+
+      let Some((key, val)) = line.split_once('=') else {
+        continue;
+      };
+      let (key, val) = (key.trim(), val.trim());
+
+      match section {
+        Section::Audio if key == "single_track" => {
+          single_track = val == "true";
+        }
+        Section::Track(n) => {
+          let entry = raw_tracks.entry(n).or_default();
+          match key {
+            "name" => entry.name = Some(val),
+            "index" => entry.index = Some(val),
+            "offset" => entry.offset = Some(val),
+            _ => {}
+          }
+        }
+        _ => {}
+      }
+    }
 
     let mut tracks = Vec::new();
     for i in 0.. {
-      let section = format!("track.{}", i);
-      if !doc.sections.contains_key(&section) {
+      let Some(raw) = raw_tracks.get(&i) else {
         break;
-      }
+      };
 
-      let name = doc
-        .get(&section, "name")
-        .ok_or_else(|| anyhow!("track section {} missing 'name'", section))?;
-      let index_str = doc
-        .get(&section, "index")
-        .ok_or_else(|| anyhow!("track section {} missing 'index'", section))?;
-      let offset_str = doc
-        .get(&section, "offset")
-        .ok_or_else(|| anyhow!("track section {} missing 'offset'", section))?;
+      let name = raw
+        .name
+        .ok_or_else(|| anyhow!("track section track.{} missing 'name'", i))?;
+      let index_str = raw
+        .index
+        .ok_or_else(|| anyhow!("track section track.{} missing 'index'", i))?;
+      let offset_str = raw
+        .offset
+        .ok_or_else(|| anyhow!("track section track.{} missing 'offset'", i))?;
 
       let index = index_str.parse::<usize>().map_err(|_| {
-        anyhow!("invalid index: '{}' in section {}", index_str, section)
+        anyhow!("invalid index: '{}' in section track.{}", index_str, i)
       })?;
       let offset = offset_str.parse::<f32>().map_err(|_| {
-        anyhow!("invalid offset: '{}' in section {}", offset_str, section)
+        anyhow!("invalid offset: '{}' in section track.{}", offset_str, i)
       })?;
 
       tracks.push(TrackConfig {

@@ -13,7 +13,7 @@ pub struct LoudnormResult {
   pub target_offset: f32,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StepType {
   MixComputation,
   AudioAnalysis,
@@ -21,7 +21,7 @@ pub enum StepType {
 }
 
 impl StepType {
-  pub fn name(&self) -> &'static str {
+  pub fn name(self) -> &'static str {
     match self {
       Self::MixComputation => "Mix Computation",
       Self::AudioAnalysis => "Audio Analysis",
@@ -57,72 +57,53 @@ pub struct VolumeDetectInfo {
   pub volume_db: f32,
 }
 
-pub struct FfmpegParser;
+pub fn extract_loudnorm_val(line: &str, key: &str) -> Option<f32> {
+  let (_, after_key) = line.split_once(key)?;
+  let (_, after_colon) = after_key.split_once(':')?;
+  let (_, after_quote) = after_colon.split_once('"')?;
+  let (val_str, _) = after_quote.split_once('"')?;
+  val_str.trim().parse().ok()
+}
 
-impl FfmpegParser {
-  pub fn extract_loudnorm_val(line: &str, key: &str) -> Option<f32> {
-    let key_pos = line.find(key)?;
-    let sub = &line[key_pos + key.len()..];
-    let colon_pos = sub.find(':')?;
-    let val_part = &sub[colon_pos + 1..];
+pub fn parse_duration(line: &str) -> Option<f32> {
+  let (_, rest) = line.split_once("Duration:")?;
+  let time_str = rest.split(',').next()?.trim();
+  let mut parts = time_str.split(':');
 
-    // Find the first quote
-    let start_quote = val_part.find('"')?;
-    let val_part = &val_part[start_quote + 1..];
+  let hours: f32 = parts.next()?.trim().parse().ok()?;
+  let minutes: f32 = parts.next()?.trim().parse().ok()?;
+  let seconds: f32 = parts.next()?.trim().parse().ok()?;
 
-    // Find the closing quote
-    let end_quote = val_part.find('"')?;
-    let val_str = &val_part[..end_quote];
+  parts
+    .next()
+    .is_none()
+    .then_some(hours * 3600.0 + minutes * 60.0 + seconds)
+}
 
-    val_str.trim().parse::<f32>().ok()
+pub fn parse_volume_detect(line: &str) -> Option<VolumeDetectInfo> {
+  let (_, after_prefix) = line.split_once("volumedetect_")?;
+  let end_digits = after_prefix
+    .find(|c: char| !c.is_ascii_digit())
+    .unwrap_or(after_prefix.len());
+  if end_digits == 0 {
+    return None;
   }
+  let track_index: usize = after_prefix[..end_digits].parse().ok()?;
 
-  pub fn parse_duration(line: &str) -> Option<f32> {
-    let pos = line.find("Duration:")?;
-    let sub = line[pos + 9..].split(',').next()?;
-    let mut parts = sub.trim().split(':');
-
-    let hours: f32 = parts.next()?.trim().parse().ok()?;
-    let minutes: f32 = parts.next()?.trim().parse().ok()?;
-    let seconds: f32 = parts.next()?.trim().parse().ok()?;
-
-    if parts.next().is_none() {
-      Some(hours * 3600.0 + minutes * 60.0 + seconds)
+  let (volume_type, rest) =
+    if let Some((_, s)) = line.split_once("mean_volume:") {
+      (VolumeType::Mean, s)
     } else {
-      None
-    }
-  }
-
-  pub fn parse_volume_detect(line: &str) -> Option<VolumeDetectInfo> {
-    let pos = line.find("volumedetect_")?;
-    let sub = &line[pos + 13..];
-
-    // Find where the index digits end
-    let end_digits =
-      sub.find(|c: char| !c.is_ascii_digit()).unwrap_or(sub.len());
-    if end_digits == 0 {
-      return None;
-    }
-    let track_index: usize = sub[..end_digits].parse().ok()?;
-
-    // Check if it contains mean_volume: or max_volume:
-    let (volume_type, val_pos) = if let Some(p) = line.find("mean_volume:") {
-      (VolumeType::Mean, p + 12)
-    } else {
-      let p = line.find("max_volume:")?;
-      (VolumeType::Max, p + 11)
+      let (_, s) = line.split_once("max_volume:")?;
+      (VolumeType::Max, s)
     };
 
-    let val_sub = &line[val_pos..];
-    let val_str = val_sub.split_whitespace().next()?;
-    let volume_db: f32 = val_str.parse().ok()?;
-
-    Some(VolumeDetectInfo {
-      track_index,
-      volume_type,
-      volume_db,
-    })
-  }
+  let volume_db: f32 = rest.split_whitespace().next()?.parse().ok()?;
+  Some(VolumeDetectInfo {
+    track_index,
+    volume_type,
+    volume_db,
+  })
 }
 
 #[derive(Debug, Clone, Default)]
@@ -142,11 +123,7 @@ impl ProgressInfo {
       false
     } else if let Some(val) = line.strip_prefix("out_time=") {
       let trimmed = val.trim();
-      let formatted_time = if let Some(dot_idx) = trimmed.find('.') {
-        &trimmed[..dot_idx]
-      } else {
-        trimmed
-      };
+      let formatted_time = trimmed.split_once('.').map_or(trimmed, |(t, _)| t);
       self.out_time = Some(Arc::from(formatted_time));
       false
     } else if let Some(val) = line.strip_prefix("speed=") {

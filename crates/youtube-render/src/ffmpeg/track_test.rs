@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use super::{AudioRenderer, TrackStats};
+use super::{append_filter_args, compute_mix_volumes, TrackStats};
 use crate::ffmpeg::settings::{AudioSettings, TrackConfig};
 
 fn three_track_settings(
@@ -52,8 +52,7 @@ fn test_compute_mix_hierarchy() {
       },
     ];
 
-    let computed =
-      AudioRenderer::compute_mix_volumes(&settings, &track_stats).unwrap();
+    let computed = compute_mix_volumes(&settings, &track_stats).unwrap();
     (computed[0], computed[1], computed[2]) // (mic_vol, discord_vol, game_vol)
   };
 
@@ -101,7 +100,7 @@ fn test_append_filter_args() {
   let tracks = three_track_settings(-2.0, -6.0, -16.0).tracks;
 
   let mut mixed = Vec::new();
-  AudioRenderer::append_filter_args(
+  append_filter_args(
     &mut mixed,
     &tracks,
     Some(&[-2.0, -1.0, -6.0]),
@@ -120,11 +119,6 @@ fn test_append_filter_args() {
   );
 
   let mut loudnorm_only = Vec::new();
-  AudioRenderer::append_filter_args(
-    &mut loudnorm_only,
-    &tracks,
-    None,
-    "loudnorm=I=-14",
-  );
+  append_filter_args(&mut loudnorm_only, &tracks, None, "loudnorm=I=-14");
   assert_eq!(loudnorm_only, ["-af", "loudnorm=I=-14"]);
 }

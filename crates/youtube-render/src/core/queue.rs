@@ -1,7 +1,7 @@
 use std::{
   mem,
   path::{Path, PathBuf},
-  sync::{mpsc::channel, Arc, Mutex},
+  sync::{Arc, Mutex},
   thread,
 };
 
@@ -17,10 +17,10 @@ mod queue_test;
 pub enum QueueItemStatus {
   Pending,
   Processing {
-    step: Arc<str>,
+    step: &'static str,
     percent: f32,
-    speed: Arc<str>,
-    time_str: Arc<str>,
+    speed: Option<Arc<str>>,
+    time_str: Option<Arc<str>>,
   },
   Completed,
   Failed(Arc<str>),
@@ -28,20 +28,6 @@ pub enum QueueItemStatus {
 }
 
 impl QueueItemStatus {
-  fn processing(
-    step: &str,
-    percent: f32,
-    speed: Arc<str>,
-    time_str: Arc<str>,
-  ) -> Self {
-    Self::Processing {
-      step: Arc::from(step),
-      percent,
-      speed,
-      time_str,
-    }
-  }
-
   pub fn is_pending(&self) -> bool {
     matches!(self, Self::Pending)
   }
@@ -60,27 +46,26 @@ fn compute_output_path(input_path: &str, queue: &[QueueItem]) -> String {
       || queue.iter().any(|item| &*item.output_path == path)
   };
 
-  let candidate = candidate.to_string_lossy().into_owned();
-  if !taken(&candidate) {
-    return candidate;
+  let first = candidate.to_string_lossy().into_owned();
+  if !taken(&first) {
+    return first;
   }
 
-  let parent = Path::new(&candidate)
-    .parent()
-    .unwrap_or_else(|| Path::new(""));
-  let stem = Path::new(&candidate)
+  let parent = candidate.parent().unwrap_or_else(|| Path::new(""));
+  let stem = candidate
     .file_stem()
     .and_then(|s| s.to_str())
     .unwrap_or("output");
-  let mut suffix = 1;
-  loop {
-    let candidate = parent.join(format!("{stem}_{suffix}.mp4"));
-    let candidate = candidate.to_string_lossy().into_owned();
-    if !taken(&candidate) {
-      return candidate;
+  for suffix in 1.. {
+    let next = parent
+      .join(format!("{stem}_{suffix}.mp4"))
+      .to_string_lossy()
+      .into_owned();
+    if !taken(&next) {
+      return next;
     }
-    suffix += 1;
   }
+  unreachable!()
 }
 
 #[derive(Debug, Clone)]
@@ -88,7 +73,6 @@ pub struct QueueItem {
   pub id: usize,
   pub input_path: Arc<str>,
   pub output_path: Arc<str>,
-  pub preset_index: usize,
   pub settings: AudioSettings,
   pub status: QueueItemStatus,
   pub logs: Vec<Arc<str>>,
@@ -101,7 +85,7 @@ pub struct AppState {
   pub parallel_jobs: usize,
   pub is_running: bool,
   pub active_processes: Vec<(usize, Arc<RenderProcess>)>,
-  pub next_id: usize,
+  next_id: usize,
 }
 
 impl AppState {
@@ -132,15 +116,17 @@ impl AppState {
       .any(|(job_id, _)| *job_id == id)
   }
 
+  pub fn has_pending(&self) -> bool {
+    self.queue.iter().any(|item| item.status.is_pending())
+  }
+
   pub fn add_file(&mut self, path: String) {
     let output_path = compute_output_path(&path, &self.queue);
-    let preset_index = 0;
     self.queue.push(QueueItem {
       id: self.next_id,
       input_path: Arc::from(path),
       output_path: Arc::from(output_path),
-      preset_index,
-      settings: AudioSettings::from_preset(&Preset::builtins()[preset_index]),
+      settings: AudioSettings::from_preset(&Preset::builtins()[0]),
       status: QueueItemStatus::Pending,
       logs: Vec::new(),
     });
@@ -207,10 +193,6 @@ impl AppState {
     Self::pump_queue(state);
   }
 
-  fn has_pending(&self) -> bool {
-    self.queue.iter().any(|item| item.status.is_pending())
-  }
-
   fn pump_queue(state: &Arc<Mutex<AppState>>) {
     loop {
       let job = {
@@ -246,8 +228,12 @@ impl AppState {
       .position(|item| item.status.is_pending())?;
     let item = &mut self.queue[pos];
 
-    item.status =
-      QueueItemStatus::processing("Starting...", 0.0, "".into(), "".into());
+    item.status = QueueItemStatus::Processing {
+      step: "Starting...",
+      percent: 0.0,
+      speed: None,
+      time_str: None,
+    };
     item.logs.clear();
 
     let job = Job {
@@ -274,25 +260,17 @@ impl AppState {
       output_path,
       settings,
     } = job;
-    let (tx, rx) = channel();
 
-    let worker = thread::spawn(move || {
-      // Progress travels over `tx`, so failures are already on screen by the
-      // time this returns an error.
-      let _ = process.execute(&input_path, &output_path, &settings, tx);
-    });
-
-    while let Ok(progress) = rx.recv() {
-      let mut state = state.lock().unwrap();
-      if !state.is_running || !state.is_job_active(id) {
-        break;
-      }
-      if let Some(item) = state.item_mut(id) {
-        item.apply_progress(progress);
-      }
-    }
-
-    let _ = worker.join();
+    // Progress and failures are applied directly through the callback.
+    let _ =
+      process.execute(&input_path, &output_path, &settings, &|progress| {
+        let mut state = state.lock().unwrap();
+        if state.is_running && state.is_job_active(id) {
+          if let Some(item) = state.item_mut(id) {
+            item.apply_progress(progress);
+          }
+        }
+      });
 
     {
       let mut state = state.lock().unwrap();
@@ -325,8 +303,12 @@ impl QueueItem {
   fn apply_progress(&mut self, progress: JobProgress) {
     match progress {
       JobProgress::Starting(step) => {
-        self.status =
-          QueueItemStatus::processing(step.name(), 0.0, "".into(), "".into());
+        self.status = QueueItemStatus::Processing {
+          step: step.name(),
+          percent: 0.0,
+          speed: None,
+          time_str: None,
+        };
       }
       JobProgress::Log(line) => self.logs.push(line),
       JobProgress::Progress {
@@ -335,16 +317,16 @@ impl QueueItem {
         speed,
         time_str,
       } => {
-        self.status = QueueItemStatus::processing(
-          step.name(),
+        self.status = QueueItemStatus::Processing {
+          step: step.name(),
           percent,
-          speed.unwrap_or_default(),
-          time_str.unwrap_or_default(),
-        );
+          speed,
+          time_str,
+        };
       }
       JobProgress::Completed => self.status = QueueItemStatus::Completed,
       JobProgress::Failed(error) => {
-        self.status = QueueItemStatus::Failed(error)
+        self.status = QueueItemStatus::Failed(error);
       }
     }
   }
