@@ -1,6 +1,6 @@
 #![cfg(windows)]
 
-use std::env;
+use std::{env, iter};
 
 use anyhow::Result;
 use windows::{
@@ -10,8 +10,6 @@ use windows::{
     System::Threading::CreateMutexW,
   },
 };
-
-use crate::utils::to_wide;
 
 const MUTEX_PREFIX: &str = "Local\\VolumeLevelLock-";
 
@@ -29,10 +27,12 @@ impl Drop for InstanceGuard {
 }
 
 pub fn acquire_single_instance_guard() -> Result<Option<InstanceGuard>> {
-  let username =
-    env::var("USERNAME").unwrap_or_else(|_| "UnknownUser".to_string());
-  let mutex_name = format!("{}{}", MUTEX_PREFIX, username);
-  let mutex_name_utf16 = to_wide(&mutex_name);
+  let username = env::var("USERNAME");
+  let username = username.as_deref().unwrap_or("UnknownUser");
+  let mutex_name_utf16: Vec<u16> = format!("{MUTEX_PREFIX}{username}")
+    .encode_utf16()
+    .chain(iter::once(0))
+    .collect();
 
   // SAFETY: `mutex_name_utf16` is a NUL-terminated UTF-16 buffer built
   // above and stays alive for the call. The handle it returns is either

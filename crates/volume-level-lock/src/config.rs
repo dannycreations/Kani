@@ -4,18 +4,15 @@ use std::{
   env, fs,
   io::ErrorKind,
   path::{Path, PathBuf},
-  sync::atomic::Ordering,
 };
 
-use anyhow::{anyhow, Result};
-
-use crate::enforcer::VolumeState;
+use anyhow::{bail, Result};
 
 #[cfg(test)]
 #[path = "config_test.rs"]
 mod config_test;
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Config {
   pub input_target: u32,
   pub output_target: u32,
@@ -39,24 +36,29 @@ fn parse_percent(val: &str) -> Option<u32> {
 }
 
 impl Config {
-  pub fn load() -> Result<Self> {
-    Self::load_from_path(&Self::get_path()?)
+  pub fn get_path() -> Result<PathBuf> {
+    let mut path = env::current_exe()?;
+    if path.file_name().is_none() {
+      bail!("Could not determine executable name");
+    }
+    path.set_extension("ini");
+    Ok(path)
   }
 
-  pub fn load_from_path(path: &Path) -> Result<Self> {
+  pub fn load_from_path(path: &Path) -> Self {
     let content = match fs::read_to_string(path) {
       Ok(content) => content,
       // A missing file is left missing; only a present but unusable one
       // gets rewritten.
       Err(err) if err.kind() == ErrorKind::NotFound => {
-        return Ok(Self::default());
+        return Self::default();
       }
       // An unreadable file is treated the same as a corrupted one, so
       // both take the same rewrite path.
-      Err(_) => return Ok(Self::reset_to_default(path)),
+      Err(_) => return Self::reset_to_default(path),
     };
 
-    Ok(Self::parse(&content).unwrap_or_else(|| Self::reset_to_default(path)))
+    Self::parse(&content).unwrap_or_else(|| Self::reset_to_default(path))
   }
 
   fn parse(content: &str) -> Option<Self> {
@@ -91,40 +93,8 @@ impl Config {
     default_config
   }
 
-  pub fn from_state(state: &VolumeState) -> Self {
-    Self {
-      input_target: state.input_target.load(Ordering::SeqCst),
-      output_target: state.output_target.load(Ordering::SeqCst),
-      input_paused: state.input_paused.load(Ordering::SeqCst),
-      output_paused: state.output_paused.load(Ordering::SeqCst),
-    }
-  }
-
-  pub fn apply_to(&self, state: &VolumeState) -> bool {
-    if *self == Self::from_state(state) {
-      return false;
-    }
-    state
-      .input_target
-      .store(self.input_target, Ordering::SeqCst);
-    state
-      .output_target
-      .store(self.output_target, Ordering::SeqCst);
-    state
-      .input_paused
-      .store(self.input_paused, Ordering::SeqCst);
-    state
-      .output_paused
-      .store(self.output_paused, Ordering::SeqCst);
-    true
-  }
-
-  pub fn save(&self) -> Result<()> {
-    self.save_to_path(&Self::get_path()?)
-  }
-
   pub fn save_to_path(&self, path: &Path) -> Result<()> {
-    if let Some(parent) = path.parent() {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
       fs::create_dir_all(parent)?;
     }
     let content = format!(
@@ -136,16 +106,5 @@ impl Config {
     );
     fs::write(path, content)?;
     Ok(())
-  }
-
-  pub fn get_path() -> Result<PathBuf> {
-    let exe_path = env::current_exe()?;
-    let exe_dir = exe_path
-      .parent()
-      .ok_or_else(|| anyhow!("Could not determine executable directory"))?;
-    let stem = exe_path
-      .file_stem()
-      .ok_or_else(|| anyhow!("Could not determine executable name"))?;
-    Ok(exe_dir.join(stem).with_extension("ini"))
   }
 }

@@ -4,7 +4,7 @@ use std::{
   env, mem::size_of, os::windows::ffi::OsStrExt, path::PathBuf, slice,
 };
 
-use anyhow::{bail, Result};
+use anyhow::{Context, Result};
 use windows::{
   core::{w, PCWSTR},
   Win32::System::Registry::{
@@ -18,14 +18,23 @@ const REG_RUN_PATH: PCWSTR =
   w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 const REG_VALUE_NAME: PCWSTR = w!("VolumeLevelLock");
 
-fn with_run_key<R>(
-  access: REG_SAM_FLAGS,
-  f: impl FnOnce(HKEY) -> R,
-) -> Option<R> {
-  // SAFETY: the key path is a module constant, so it outlives the call,
-  // and the handle opened here is closed before this function returns.
+struct RegKey(HKEY);
+
+impl Drop for RegKey {
+  fn drop(&mut self) {
+    // SAFETY: `self.0` was opened by `RegOpenKeyExW` or `RegCreateKeyExW`
+    // and is closed once here when the guard drops.
+    unsafe {
+      let _ = RegCloseKey(self.0);
+    }
+  }
+}
+
+fn open_run_key(access: REG_SAM_FLAGS) -> Option<RegKey> {
+  let mut key_handle = HKEY::default();
+  // SAFETY: `REG_RUN_PATH` is a module constant, so it outlives the call,
+  // and `key_handle` is wrapped in `RegKey` only on success.
   unsafe {
-    let mut key_handle = HKEY::default();
     if RegOpenKeyExW(
       HKEY_CURRENT_USER,
       REG_RUN_PATH,
@@ -37,11 +46,8 @@ fn with_run_key<R>(
     {
       return None;
     }
-
-    let result = f(key_handle);
-    let _ = RegCloseKey(key_handle);
-    Some(result)
   }
+  Some(RegKey(key_handle))
 }
 
 pub fn register_autorun() -> Result<PathBuf> {
@@ -56,12 +62,11 @@ pub fn register_autorun() -> Result<PathBuf> {
   command.push(b'"' as u16);
   command.push(0);
 
-  // SAFETY: `key_handle` is only used after `RegCreateKeyExW` reports
-  // success, and it is closed on every path out of this block. The key
-  // path and value name are module constants.
+  let mut key_handle = HKEY::default();
+  // SAFETY: `REG_RUN_PATH` is a module constant, and `key_handle` is
+  // wrapped in `RegKey` immediately upon success.
   unsafe {
-    let mut key_handle = HKEY::default();
-    if RegCreateKeyExW(
+    RegCreateKeyExW(
       HKEY_CURRENT_USER,
       REG_RUN_PATH,
       Some(0),
@@ -72,50 +77,43 @@ pub fn register_autorun() -> Result<PathBuf> {
       &mut key_handle,
       None,
     )
-    .is_err()
-    {
-      bail!("Failed to create/open registry key for autorun");
-    }
+    .ok()
+    .context("Failed to create/open registry key for autorun")?;
+  }
+  let key = RegKey(key_handle);
 
-    // SAFETY: `REG_SZ` is documented to take a NUL-terminated UTF-16
-    // string, so the same bytes are read back as a `&[u8]`. `command` is
-    // built above, stays alive for the call, and is NUL-terminated.
+  // SAFETY: `REG_SZ` is documented to take a NUL-terminated UTF-16
+  // string, so the same bytes are read back as a `&[u8]`. `command` is
+  // built above, stays alive for the call, and is NUL-terminated.
+  unsafe {
     let bytes = slice::from_raw_parts(
       command.as_ptr().cast::<u8>(),
       command.len() * size_of::<u16>(),
     );
-    let result =
-      RegSetValueExW(key_handle, REG_VALUE_NAME, Some(0), REG_SZ, Some(bytes));
-    let _ = RegCloseKey(key_handle);
-
-    if result.is_err() {
-      bail!("Failed to write registry value for autorun");
-    }
+    RegSetValueExW(key.0, REG_VALUE_NAME, Some(0), REG_SZ, Some(bytes))
+      .ok()
+      .context("Failed to write registry value for autorun")?;
   }
 
   Ok(executable_path)
 }
 
 pub fn deregister_autorun() {
-  with_run_key(KEY_WRITE, |key_handle| {
-    // SAFETY: `key_handle` is the open key handle `with_run_key` owns
-    // for the duration of this call, and the value name is a module
-    // constant.
+  if let Some(key) = open_run_key(KEY_WRITE) {
+    // SAFETY: `key.0` is a live handle owned by `RegKey`, and
+    // `REG_VALUE_NAME` is a module constant.
     unsafe {
-      let _ = RegDeleteValueW(key_handle, REG_VALUE_NAME);
+      let _ = RegDeleteValueW(key.0, REG_VALUE_NAME);
     }
-  });
+  }
 }
 
 pub fn is_autorun_registered() -> bool {
-  with_run_key(KEY_READ, |key_handle| {
-    // SAFETY: `key_handle` is the open key handle `with_run_key` owns
-    // for the duration of this call, and passing no out-parameters asks
-    // only whether the value exists.
+  open_run_key(KEY_READ).is_some_and(|key| {
+    // SAFETY: `key.0` is a live handle owned by `RegKey`, and passing no
+    // out-parameters asks only whether the value exists.
     unsafe {
-      RegQueryValueExW(key_handle, REG_VALUE_NAME, None, None, None, None)
-        .is_ok()
+      RegQueryValueExW(key.0, REG_VALUE_NAME, None, None, None, None).is_ok()
     }
   })
-  .unwrap_or(false)
 }

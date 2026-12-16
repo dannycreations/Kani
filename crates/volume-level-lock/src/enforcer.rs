@@ -1,7 +1,7 @@
 #![cfg(windows)]
 
 use std::sync::{
-  atomic::{AtomicBool, AtomicU32, Ordering},
+  atomic::{AtomicU32, Ordering},
   mpsc::Sender,
   Arc,
 };
@@ -25,7 +25,7 @@ use windows::{
   },
 };
 
-use crate::utils::wake_main_thread;
+use crate::wake_main_thread;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AudioFlow {
@@ -42,60 +42,11 @@ impl AudioFlow {
   }
 }
 
-pub enum EnforcerEvent {
-  RebindRole(AudioFlow, ERole),
-  ConfigChanged,
-}
-
 const ROLES: [ERole; 3] = [eConsole, eMultimedia, eCommunications];
 const VOLUME_EPSILON: f32 = 0.005;
 
-fn role_slot(role: ERole) -> usize {
-  ROLES.iter().position(|&known| known == role).unwrap_or(0)
-}
-
-pub struct VolumeState {
-  pub input_target: AtomicU32,
-  pub output_target: AtomicU32,
-  pub input_paused: AtomicBool,
-  pub output_paused: AtomicBool,
-}
-
-impl VolumeState {
-  pub fn new(
-    input_target: u32,
-    output_target: u32,
-    input_paused: bool,
-    output_paused: bool,
-  ) -> Self {
-    Self {
-      input_target: AtomicU32::new(input_target),
-      output_target: AtomicU32::new(output_target),
-      input_paused: AtomicBool::new(input_paused),
-      output_paused: AtomicBool::new(output_paused),
-    }
-  }
-
-  #[inline]
-  pub fn target(&self, flow: AudioFlow) -> &AtomicU32 {
-    match flow {
-      AudioFlow::Input => &self.input_target,
-      AudioFlow::Output => &self.output_target,
-    }
-  }
-
-  #[inline]
-  pub fn paused(&self, flow: AudioFlow) -> &AtomicBool {
-    match flow {
-      AudioFlow::Input => &self.input_paused,
-      AudioFlow::Output => &self.output_paused,
-    }
-  }
-
-  #[inline]
-  pub fn scalar(&self, flow: AudioFlow) -> f32 {
-    (self.target(flow).load(Ordering::SeqCst) as f32 / 100.0).clamp(0.0, 1.0)
-  }
+fn target_scalar(percent: u32) -> f32 {
+  (percent as f32 / 100.0).clamp(0.0, 1.0)
 }
 
 fn is_drifted(current: f32, target: f32) -> bool {
@@ -124,12 +75,12 @@ fn enforce(endpoint: &IAudioEndpointVolume, target: f32, context_guid: &GUID) {
 
 pub struct AudioEnforcer {
   flow: AudioFlow,
-  state: Arc<VolumeState>,
+  target: Arc<AtomicU32>,
   enumerator: IMMDeviceEnumerator,
   notification_client: Option<IMMNotificationClient>,
   bindings: [Option<AudioBinding>; ROLES.len()],
   context_guid: GUID,
-  event_tx: Sender<EnforcerEvent>,
+  rebind_tx: Sender<(AudioFlow, ERole)>,
   main_thread_id: u32,
 }
 
@@ -159,8 +110,8 @@ impl Drop for AudioEnforcer {
 impl AudioEnforcer {
   pub fn new(
     flow: AudioFlow,
-    state: Arc<VolumeState>,
-    event_tx: Sender<EnforcerEvent>,
+    target: u32,
+    rebind_tx: Sender<(AudioFlow, ERole)>,
     main_thread_id: u32,
   ) -> Result<Self> {
     // SAFETY: `MMDeviceEnumerator` is a registered in-process COM class
@@ -171,18 +122,24 @@ impl AudioEnforcer {
     let context_guid = GUID::new()?;
     Ok(Self {
       flow,
-      state,
+      target: Arc::new(AtomicU32::new(target)),
       enumerator,
       notification_client: None,
       bindings: Default::default(),
       context_guid,
-      event_tx,
+      rebind_tx,
       main_thread_id,
     })
   }
 
-  pub fn flow(&self) -> AudioFlow {
-    self.flow
+  pub fn set_target(&mut self, target: u32) {
+    let prev = self.target.swap(target, Ordering::Relaxed);
+    if prev != target && self.notification_client.is_some() {
+      let scalar = target_scalar(target);
+      for binding in self.bindings.iter().flatten() {
+        enforce(&binding.endpoint, scalar, &self.context_guid);
+      }
+    }
   }
 
   pub fn enable(&mut self) -> Result<()> {
@@ -190,10 +147,10 @@ impl AudioEnforcer {
       return Ok(());
     }
 
-    // Setup device notification client to detect default device changes
+    // Setup device notification client to detect default device changes.
     let client_interface: IMMNotificationClient = DeviceNotificationClient {
       flow: self.flow,
-      event_tx: self.event_tx.clone(),
+      rebind_tx: self.rebind_tx.clone(),
       main_thread_id: self.main_thread_id,
     }
     .into();
@@ -208,7 +165,7 @@ impl AudioEnforcer {
     }
     self.notification_client = Some(client_interface);
 
-    // Bind existing active endpoints
+    // Bind and enforce existing active endpoints.
     for &role in &ROLES {
       let _ = self.bind_role(role);
     }
@@ -236,8 +193,16 @@ impl AudioEnforcer {
     self.bindings = Default::default();
   }
 
-  pub fn bind_role(&mut self, role: ERole) -> Result<()> {
-    let slot = role_slot(role);
+  pub fn rebind_role(&mut self, role: ERole) {
+    if self.notification_client.is_some() {
+      let _ = self.bind_role(role);
+    }
+  }
+
+  fn bind_role(&mut self, role: ERole) -> Result<()> {
+    let Some(slot) = ROLES.iter().position(|&known| known == role) else {
+      return Ok(());
+    };
     // Drop the existing binding for this slot, if any (triggers Drop,
     // which unregisters its notify callback).
     self.bindings[slot] = None;
@@ -255,32 +220,25 @@ impl AudioEnforcer {
 
       let callback: IAudioEndpointVolumeCallback = VolumeNotificationCallback {
         endpoint: endpoint.clone(),
-        state: self.state.clone(),
-        flow: self.flow,
+        target: self.target.clone(),
         context_guid: self.context_guid,
       }
       .into();
       endpoint.RegisterControlChangeNotify(&callback)?;
 
+      let target = target_scalar(self.target.load(Ordering::Relaxed));
+      enforce(&endpoint, target, &self.context_guid);
       self.bindings[slot] = Some(AudioBinding { endpoint, callback });
     }
 
     Ok(())
-  }
-
-  pub fn force_to_target(&self) {
-    let target = self.state.scalar(self.flow);
-    for binding in self.bindings.iter().flatten() {
-      enforce(&binding.endpoint, target, &self.context_guid);
-    }
   }
 }
 
 #[implement(IAudioEndpointVolumeCallback)]
 struct VolumeNotificationCallback {
   endpoint: IAudioEndpointVolume,
-  state: Arc<VolumeState>,
-  flow: AudioFlow,
+  target: Arc<AtomicU32>,
   context_guid: GUID,
 }
 
@@ -296,13 +254,25 @@ impl IAudioEndpointVolumeCallback_Impl for VolumeNotificationCallback_Impl {
     // COM contract documents this callback's parameter as a pointer to a
     // live `AUDIO_VOLUME_NOTIFICATION_DATA` valid for the call.
     let data = unsafe { &*notification_data_ptr };
-    // Ignore changes triggered by ourselves
+    // Ignore changes triggered by ourselves.
     if data.guidEventContext == self.context_guid {
       return Ok(());
     }
 
-    let target = self.state.scalar(self.flow);
-    enforce(&self.endpoint, target, &self.context_guid);
+    // Use `fMasterVolume` from the notification directly to avoid an
+    // extra COM read round-trip, and skip mute-only or in-range events.
+    let target = target_scalar(self.target.load(Ordering::Relaxed));
+    if !is_drifted(data.fMasterVolume, target) {
+      return Ok(());
+    }
+
+    // SAFETY: `self.endpoint` is a live interface owned by this callback,
+    // and `self.context_guid` stays alive across the call.
+    unsafe {
+      let _ = self
+        .endpoint
+        .SetMasterVolumeLevelScalar(target, &self.context_guid);
+    }
 
     Ok(())
   }
@@ -311,7 +281,7 @@ impl IAudioEndpointVolumeCallback_Impl for VolumeNotificationCallback_Impl {
 #[implement(IMMNotificationClient)]
 struct DeviceNotificationClient {
   flow: AudioFlow,
-  event_tx: Sender<EnforcerEvent>,
+  rebind_tx: Sender<(AudioFlow, ERole)>,
   main_thread_id: u32,
 }
 
@@ -338,10 +308,8 @@ impl IMMNotificationClient_Impl for DeviceNotificationClient_Impl {
     role: ERole,
     _default_device_id_ptr: &PCWSTR,
   ) -> WinResult<()> {
-    if flow == self.flow.data_flow() {
-      let _ = self
-        .event_tx
-        .send(EnforcerEvent::RebindRole(self.flow, role));
+    if flow == self.flow.data_flow() && ROLES.contains(&role) {
+      let _ = self.rebind_tx.send((self.flow, role));
       wake_main_thread(self.main_thread_id);
     }
     Ok(())
