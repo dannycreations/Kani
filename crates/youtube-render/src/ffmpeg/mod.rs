@@ -57,10 +57,10 @@ pub const DEFAULT_CUSTOM_VFLAGS: &[&str] = &[
   "32",
   // --- Adaptive Quantization (Quality Fine-Tuning) ---
   // Enable spatial adaptive quantization to optimize bitrate allocation based on scene detail.
-  "-spatial_aq",
+  "-spatial-aq",
   "1",
   // Enable temporal adaptive quantization to reduce motion artifacts across consecutive frames.
-  "-temporal_aq",
+  "-temporal-aq",
   "1",
   // AQ strength set to 8 (balanced AQ scale 1-15 for high visual quality).
   "-aq-strength",

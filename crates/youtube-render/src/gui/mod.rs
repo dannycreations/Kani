@@ -32,6 +32,7 @@ pub enum AppTab {
 pub struct RenderApp {
   pub(super) state: Arc<Mutex<AppState>>,
   pub(super) selected_job_id: Option<usize>,
+  pub(super) copied_logs_job: Option<usize>,
   pub(super) expanded_job: Option<(usize, Vec<Entity<InputState>>)>,
   pub(super) active_tab: AppTab,
   pub(super) ffmpeg_path_state: Entity<InputState>,
@@ -121,6 +122,7 @@ impl RenderApp {
     Self {
       state,
       selected_job_id: None,
+      copied_logs_job: None,
       expanded_job: None,
       active_tab: AppTab::Queue,
       ffmpeg_path_state,

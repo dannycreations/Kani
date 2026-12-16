@@ -182,6 +182,8 @@ impl RenderApp {
     let left_col = v_flex()
       .gap_2()
       .h_full()
+      .min_w_0()
+      .min_h_0()
       .child(
         div()
           .font_weight(FontWeight::BOLD)
@@ -200,6 +202,8 @@ impl RenderApp {
       .child(
         v_flex()
           .flex_1()
+          .min_w_0()
+          .min_h_0()
           .overflow_y_scrollbar()
           .gap_2()
           .when(queue_items.is_empty(), |this| {
@@ -217,20 +221,27 @@ impl RenderApp {
     let (container, left_wrap, right_wrap) = if use_two_columns {
       (
         h_flex(),
-        v_flex().flex_1().h_full(),
-        v_flex().flex_1().h_full(),
+        v_flex().flex_1().min_w_0().min_h_0().h_full(),
+        v_flex().flex_1().min_w_0().min_h_0().h_full(),
       )
     } else {
       (
         v_flex(),
-        v_flex().w_full().h(px(250.0)),
-        v_flex().w_full().flex_grow(1.0).h_full(),
+        v_flex().w_full().min_w_0().h(px(250.0)),
+        v_flex()
+          .w_full()
+          .min_w_0()
+          .min_h_0()
+          .flex_grow(1.0)
+          .h_full(),
       )
     };
 
     container
       .w_full()
       .flex_grow(1.0)
+      .min_w_0()
+      .min_h_0()
       .h_full()
       .gap_4()
       .child(left_wrap.child(left_col))
@@ -305,11 +316,13 @@ impl RenderApp {
         h_flex()
           .justify_between()
           .items_center()
+          .gap_2()
           .child(
             div()
               .id(("filename", id))
               .cursor_pointer()
               .flex_1()
+              .min_w_0()
               .text_sm()
               .child(display_name)
               .on_click(cx.listener(move |this, _, _, cx| {

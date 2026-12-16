@@ -1,5 +1,6 @@
 use std::{
   borrow::Cow,
+  collections::VecDeque,
   fmt::Write as _,
   io::{BufRead, BufReader},
   path::Path,
@@ -26,6 +27,8 @@ use crate::ffmpeg::{
 #[cfg(test)]
 #[path = "process_test.rs"]
 mod process_test;
+
+const MAX_STDERR_TAIL_LINES: usize = 100;
 
 struct Step<'a> {
   kind: StepType,
@@ -161,6 +164,7 @@ impl RenderProcess {
     // ffmpeg reports the media duration once on stderr; the stdout reader needs
     // it to turn timestamps into a percentage.
     let duration = OnceLock::<f32>::new();
+    let mut stderr_tail = VecDeque::with_capacity(MAX_STDERR_TAIL_LINES);
     thread::scope(|s| {
       s.spawn(|| {
         let reader = BufReader::new(stdout_pipe);
@@ -210,16 +214,27 @@ impl RenderProcess {
           Err(_) => String::from_utf8_lossy(&buf[..bytes_read]),
         };
         for line in chunk.split('\r') {
-          if line.is_empty() {
+          let trimmed = line.trim_end_matches('\n');
+          if trimmed.is_empty() {
             continue;
           }
 
-          on_line(line);
+          on_line(trimmed);
 
           if duration.get().is_none() {
-            if let Some(d) = progress::parse_duration(line) {
+            if let Some(d) = progress::parse_duration(trimmed) {
               let _ = duration.set(d);
             }
+          }
+
+          let is_stats = (trimmed.starts_with("frame=")
+            || trimmed.starts_with("size="))
+            && trimmed.contains("time=");
+          if !is_stats {
+            if stderr_tail.len() == MAX_STDERR_TAIL_LINES {
+              stderr_tail.pop_front();
+            }
+            stderr_tail.push_back(trimmed.to_string());
           }
         }
       }
@@ -231,11 +246,35 @@ impl RenderProcess {
     };
     let status = child.wait()?;
 
+    if self.cancelled.load(Ordering::SeqCst) {
+      return Err(anyhow!("Job was cancelled."));
+    }
+
     if !status.success() {
-      return Err(anyhow!(
-        "ffmpeg exited with error code: {:?}",
-        status.code()
-      ));
+      on_progress(JobProgress::Log(Arc::from(format!(
+        "Command: {} {} -progress -",
+        ffmpeg_path,
+        args.join(" ")
+      ))));
+      for line in &stderr_tail {
+        on_progress(JobProgress::Log(Arc::from(line.as_str())));
+      }
+      let detail = stderr_tail
+        .iter()
+        .rev()
+        .find(|l| !l.trim().is_empty())
+        .map(String::as_str);
+      return match detail {
+        Some(last_line) => Err(anyhow!(
+          "ffmpeg exited with error code: {:?} ({})",
+          status.code(),
+          last_line
+        )),
+        None => Err(anyhow!(
+          "ffmpeg exited with error code: {:?}",
+          status.code()
+        )),
+      };
     }
 
     Ok(())
@@ -311,7 +350,7 @@ impl RenderProcess {
     for (i, stats) in track_stats.iter().enumerate() {
       step.log(format!(
         "  {}  mean: {}   peak: {}",
-        audio_tracks[i].name,
+        &audio_tracks[i].name,
         show_db(stats.mean),
         show_db(stats.peak)
       ));
