@@ -1,6 +1,6 @@
 use std::fmt::Write as _;
 
-use crate::ffmpeg::{settings::TrackConfig, AudioSettings};
+use crate::ffmpeg::settings::TrackConfig;
 
 #[cfg(test)]
 #[path = "track_test.rs"]
@@ -80,7 +80,6 @@ pub fn append_filter_args(
 }
 
 pub fn compute_master_gain(
-  settings: &AudioSettings,
   track_stats: &[TrackStats],
   volumes: &[f32],
   mixed_i: f32,
@@ -89,12 +88,10 @@ pub fn compute_master_gain(
 
   // Cap by the loudest active track so long silent pauses never overdrive
   // speech or swell quiet game audio up to compensate.
-  let max_active_post_lufs = settings
-    .tracks
+  let max_active_post_lufs = track_stats
     .iter()
-    .zip(track_stats)
     .zip(volumes)
-    .filter_map(|((_, stats), &vol)| {
+    .filter_map(|(stats, &vol)| {
       let lufs = stats.integrated_lufs?;
       let peak = stats.true_peak_db?;
       is_active(lufs, peak).then_some(lufs + vol)
@@ -115,10 +112,10 @@ pub fn master_filter(gain_db: f32) -> String {
 }
 
 pub fn compute_mix_volumes(
-  settings: &AudioSettings,
+  tracks: &[TrackConfig],
   track_stats: &[TrackStats],
 ) -> Option<Vec<f32>> {
-  let count = settings.tracks.len();
+  let count = tracks.len();
   if count == 0 || track_stats.len() < count {
     return None;
   }
@@ -133,8 +130,7 @@ pub fn compute_mix_volumes(
     .position(|&(lufs, peak)| is_active(lufs, peak))
   else {
     return Some(
-      settings
-        .tracks
+      tracks
         .iter()
         .zip(&measured)
         .map(|(t, &(_, peak))| silent_gain(t.offset, peak))
@@ -143,41 +139,39 @@ pub fn compute_mix_volumes(
   };
 
   let (anchor_lufs, _) = measured[anchor_idx];
-  let anchor_offset = settings.tracks[anchor_idx].offset;
+  let anchor_offset = tracks[anchor_idx].offset;
   let anchor_gain =
     (ANCHOR_TARGET_LUFS - anchor_lufs).clamp(MIN_GAIN_DB, MAX_GAIN_DB);
   let anchor_post_lufs = anchor_lufs + anchor_gain;
 
-  let mut gains = Vec::with_capacity(count);
-  let mut active = Vec::with_capacity(count);
-  for (&(lufs, peak), track) in measured.iter().zip(&settings.tracks) {
-    if is_active(lufs, peak) {
-      let target_lufs = anchor_post_lufs + (track.offset - anchor_offset);
-      let gain = (target_lufs - lufs).clamp(MIN_GAIN_DB, MAX_GAIN_DB);
-      gains.push(gain);
-      active.push(true);
-    } else {
-      gains.push(silent_gain(track.offset, peak));
-      active.push(false);
-    }
-  }
+  let mut gains: Vec<f32> = measured
+    .iter()
+    .zip(tracks)
+    .map(|(&(lufs, peak), track)| {
+      if is_active(lufs, peak) {
+        let target_lufs = anchor_post_lufs + (track.offset - anchor_offset);
+        (target_lufs - lufs).clamp(MIN_GAIN_DB, MAX_GAIN_DB)
+      } else {
+        silent_gain(track.offset, peak)
+      }
+    })
+    .collect();
 
   // Shift all active tracks equally if any peak would exceed safe headroom
   // before amix, keeping relative track balance exact.
   let max_active_post_peak = gains
     .iter()
     .zip(&measured)
-    .zip(&active)
-    .filter_map(|((&gain, &(_, peak)), &is_act)| {
-      (is_act && peak.is_finite()).then_some(peak + gain)
+    .filter_map(|(&gain, &(lufs, peak))| {
+      (is_active(lufs, peak) && peak.is_finite()).then_some(peak + gain)
     })
     .reduce(f32::max);
 
   if let Some(max_peak) = max_active_post_peak {
     let excess = max_peak - MAX_TRACK_PEAK_DB;
     if excess > 0.0 {
-      for (gain, &is_act) in gains.iter_mut().zip(&active) {
-        if is_act {
+      for (gain, &(lufs, peak)) in gains.iter_mut().zip(&measured) {
+        if is_active(lufs, peak) {
           *gain = (*gain - excess).clamp(MIN_GAIN_DB, MAX_GAIN_DB);
         }
       }

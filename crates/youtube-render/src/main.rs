@@ -42,7 +42,5 @@ fn main() -> ExitCode {
     kill_all_children();
   });
 
-  let code = runner::run(cli, state, interrupted);
-  kill_all_children();
-  ExitCode::from(code)
+  ExitCode::from(runner::run(cli, state, interrupted))
 }

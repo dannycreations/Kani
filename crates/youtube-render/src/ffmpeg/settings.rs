@@ -115,11 +115,14 @@ impl AudioSettings {
       }
     }
 
-    let mut tracks = Vec::new();
-    for i in 0.. {
-      let Some(raw) = raw_tracks.get(&i) else {
-        break;
-      };
+    let mut tracks = Vec::with_capacity(raw_tracks.len());
+    for i in 0..raw_tracks.len() {
+      let raw = raw_tracks.get(&i).ok_or_else(|| {
+        anyhow!(
+          "missing [track.{}] section (track indices must be sequential starting at 0)",
+          i
+        )
+      })?;
 
       let name = raw
         .name

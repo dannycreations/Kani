@@ -1,5 +1,4 @@
 use std::{
-  collections::HashMap,
   fs,
   io::IsTerminal,
   path::Path,
@@ -7,6 +6,7 @@ use std::{
     atomic::{AtomicBool, Ordering},
     Arc, Mutex,
   },
+  thread,
   time::{Duration, Instant},
 };
 
@@ -16,27 +16,111 @@ use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 use crate::{
   core::{
     cli::Cli,
-    queue::{
-      is_same_path, AppState, JobEvent, QueueEventKind, QueueItemStatus,
-    },
+    queue::{is_same_path, AppState, ClaimedJob, JobFinish, QueueItemStatus},
   },
-  ffmpeg::{progress::StepType, AudioSettings, JobProgress, Preset},
+  ffmpeg::{
+    progress::StepType, AudioSettings, JobProgress, Preset, RenderSettings,
+  },
 };
 
-enum OutputSink<'a> {
+enum OutputSink {
   Interactive {
     multi: MultiProgress,
     overall: Option<ProgressBar>,
-    bars: Mutex<HashMap<usize, ProgressBar>>,
     verbose: bool,
-    state: &'a Arc<Mutex<AppState>>,
   },
   Plain {
     print_lock: Mutex<()>,
     verbose: bool,
     quiet: bool,
-    state: &'a Arc<Mutex<AppState>>,
   },
+}
+
+impl OutputSink {
+  fn new(total_items: usize, verbose: bool, quiet: bool) -> Self {
+    if !quiet && std::io::stderr().is_terminal() {
+      let multi = MultiProgress::new();
+      let overall = (total_items > 1).then(|| {
+        let pb = multi.add(ProgressBar::new(total_items as u64));
+        pb.set_style(overall_bar_style());
+        pb.set_prefix("Total");
+        pb.tick();
+        pb
+      });
+      Self::Interactive {
+        multi,
+        overall,
+        verbose,
+      }
+    } else {
+      Self::Plain {
+        print_lock: Mutex::new(()),
+        verbose,
+        quiet,
+      }
+    }
+  }
+
+  fn is_verbose(&self) -> bool {
+    match self {
+      Self::Interactive { verbose, .. } => *verbose,
+      Self::Plain { verbose, quiet, .. } => *verbose && !*quiet,
+    }
+  }
+
+  fn is_quiet(&self) -> bool {
+    match self {
+      Self::Interactive { .. } => false,
+      Self::Plain { quiet, .. } => *quiet,
+    }
+  }
+
+  fn with_stderr(&self, f: impl FnOnce()) {
+    match self {
+      Self::Interactive { multi, .. } => multi.suspend(f),
+      Self::Plain { print_lock, .. } => {
+        let _guard = print_lock.lock().unwrap();
+        f();
+      }
+    }
+  }
+
+  fn create_job_bar(
+    &self,
+    index: usize,
+    total: usize,
+    short_name: &str,
+  ) -> Option<ProgressBar> {
+    let Self::Interactive { multi, overall, .. } = self else {
+      return None;
+    };
+    let pb = match overall {
+      Some(ov) => multi.insert_before(ov, ProgressBar::new(1000)),
+      None => multi.add(ProgressBar::new(1000)),
+    };
+    pb.set_style(job_bar_style());
+    pb.set_prefix(format!("[{}/{}] {short_name}", index + 1, total));
+    pb.set_message("Starting...");
+    Some(pb)
+  }
+
+  fn advance_overall(&self) {
+    if let Self::Interactive {
+      overall: Some(ov), ..
+    } = self
+    {
+      ov.inc(1);
+    }
+  }
+
+  fn finish(&self) {
+    if let Self::Interactive {
+      overall: Some(ov), ..
+    } = self
+    {
+      ov.finish_and_clear();
+    }
+  }
 }
 
 pub(super) fn job_bar_style() -> ProgressStyle {
@@ -175,11 +259,18 @@ fn print_dry_run(cli: &Cli, state: &AppState, audio: &AudioSettings) {
   }
 }
 
-fn prepare_queue(
-  cli: &Cli,
-  state: &mut AppState,
-  audio_settings: &AudioSettings,
-) -> Result<()> {
+fn ensure_parent_dir(path: &Path) -> Result<()> {
+  if let Some(parent) = path.parent() {
+    if !parent.as_os_str().is_empty() && !parent.exists() {
+      fs::create_dir_all(parent).with_context(|| {
+        format!("failed to create directory '{}'", parent.display())
+      })?;
+    }
+  }
+  Ok(())
+}
+
+fn prepare_queue(cli: &Cli, state: &mut AppState) -> Result<()> {
   if cli.output.is_some() && cli.inputs.len() > 1 {
     bail!(
       "--output can only be used with a single input file (use --output-dir for multiple files)"
@@ -209,8 +300,6 @@ fn prepare_queue(
     }
   }
 
-  state.ffmpeg_path = Arc::from(cli.ffmpeg.as_str());
-  state.enable_parallel = cli.jobs > 1;
   state.parallel_jobs = cli.jobs;
 
   if let Some(explicit_out) = &cli.output {
@@ -228,18 +317,11 @@ fn prepare_queue(
       );
     }
     if !cli.dry_run {
-      if let Some(parent) = explicit_out.parent() {
-        if !parent.as_os_str().is_empty() && !parent.exists() {
-          fs::create_dir_all(parent).with_context(|| {
-            format!("failed to create parent directory '{}'", parent.display())
-          })?;
-        }
-      }
+      ensure_parent_dir(explicit_out)?;
     }
     state.add_job(
       input.to_string_lossy().into_owned(),
       explicit_out.to_string_lossy().into_owned(),
-      audio_settings.clone(),
     );
   } else {
     for input in &cli.inputs {
@@ -249,232 +331,145 @@ fn prepare_queue(
         cli.output_dir.as_deref(),
         cli.overwrite,
       );
-      state.add_job(input_str, output_str, audio_settings.clone());
+      state.add_job(input_str, output_str);
     }
   }
 
   Ok(())
 }
 
-impl OutputSink<'_> {
-  fn handle_event(&self, event: JobEvent) {
-    match self {
-      Self::Interactive {
-        multi,
-        overall,
-        bars,
-        verbose,
-        state,
-      } => {
-        let short_name = display_filename(&event.input_path);
-        match event.kind {
-          QueueEventKind::JobStarted => {
-            let pb = match overall {
-              Some(ov) => multi.insert_before(ov, ProgressBar::new(1000)),
-              None => multi.add(ProgressBar::new(1000)),
-            };
-            pb.set_style(job_bar_style());
-            pb.set_prefix(format!(
-              "[{}/{}] {short_name}",
-              event.item_index + 1,
-              event.total_items
-            ));
-            pb.set_message("Starting...");
-            bars.lock().unwrap().insert(event.id, pb);
-          }
-          QueueEventKind::Progress(JobProgress::Starting(step)) => {
-            let pb = bars.lock().unwrap().get(&event.id).cloned();
-            if let Some(pb) = pb {
-              pb.set_position(0);
-              pb.set_message(step.name().to_string());
-            }
-          }
-          QueueEventKind::Progress(JobProgress::Progress {
-            step,
-            percent,
-            speed,
-            time_str,
-          }) => {
-            let pb = bars.lock().unwrap().get(&event.id).cloned();
-            if let Some(pb) = pb {
-              pb.set_position((percent.clamp(0.0, 1.0) * 1000.0).round() as u64);
-              pb.set_message(format_step_msg(
-                step,
-                speed.as_deref(),
-                time_str.as_deref(),
-              ));
-            }
-          }
-          QueueEventKind::Progress(JobProgress::Log(line)) => {
-            if *verbose {
-              multi.suspend(|| {
-                if event.total_items > 1 {
-                  eprintln!("[{short_name}] {line}");
-                } else {
-                  eprintln!("{line}");
-                }
-              });
-            }
-          }
-          QueueEventKind::Progress(JobProgress::Completed) => {
-            if let Some(pb) = bars.lock().unwrap().remove(&event.id) {
-              pb.finish_and_clear();
-            }
-            if let Some(ov) = overall {
-              ov.inc(1);
-            }
-            multi.suspend(|| {
-              eprintln!(
-                "Done [{}/{}]: {} -> {}",
-                event.item_index + 1,
-                event.total_items,
-                short_name,
-                event.output_path
-              );
-            });
-          }
-          QueueEventKind::Progress(JobProgress::Failed(err)) => {
-            if let Some(pb) = bars.lock().unwrap().remove(&event.id) {
-              pb.finish_and_clear();
-            }
-            if let Some(ov) = overall {
-              ov.inc(1);
-            }
-            let logs = if *verbose {
-              Vec::new()
-            } else {
-              state
-                .lock()
-                .unwrap()
-                .item(event.id)
-                .map(|item| item.logs.clone())
-                .unwrap_or_default()
-            };
-            multi.suspend(|| {
-              print_failure(
-                event.item_index,
-                event.total_items,
-                &event.input_path,
-                &err,
-                &logs,
-              );
-            });
-          }
-          QueueEventKind::JobCancelled => {
-            if let Some(pb) = bars.lock().unwrap().remove(&event.id) {
-              pb.finish_and_clear();
-            }
-            if let Some(ov) = overall {
-              ov.inc(1);
-            }
-            multi.suspend(|| {
-              eprintln!(
-                "Cancelled [{}/{}]: {short_name}",
-                event.item_index + 1,
-                event.total_items,
-              );
+fn run_job(
+  state: &Mutex<AppState>,
+  settings: &RenderSettings,
+  job: ClaimedJob,
+  fail_fast: bool,
+  sink: &OutputSink,
+) {
+  let short_name = display_filename(&job.input_path);
+  let verbose = sink.is_verbose();
+  let quiet = sink.is_quiet();
+  let logs = Mutex::new(Vec::new());
+  let mut pb = None;
+
+  let result = if job.process.is_cancelled() {
+    None
+  } else {
+    pb = sink.create_job_bar(job.index, job.total, short_name);
+    if pb.is_none() && !quiet {
+      sink.with_stderr(|| {
+        eprintln!(
+          "[{}/{}] Starting: {} -> {}",
+          job.index + 1,
+          job.total,
+          short_name,
+          job.output_path
+        );
+      });
+    }
+
+    Some(job.process.execute(
+      &job.input_path,
+      &job.output_path,
+      settings,
+      &|progress| match progress {
+        JobProgress::Starting(step) => {
+          if let Some(pb) = &pb {
+            pb.set_position(0);
+            pb.set_message(step.name().to_string());
+          } else if !quiet {
+            sink.with_stderr(|| {
+              eprintln!("[{short_name}] Step: {}", step.name());
             });
           }
         }
-      }
-      Self::Plain {
-        print_lock,
-        verbose,
-        quiet,
-        state,
-      } => {
-        let short_name = display_filename(&event.input_path);
-        match event.kind {
-          QueueEventKind::JobStarted => {
-            if !*quiet {
-              let _guard = print_lock.lock().unwrap();
-              eprintln!(
-                "[{}/{}] Starting: {} -> {}",
-                event.item_index + 1,
-                event.total_items,
-                short_name,
-                event.output_path
-              );
-            }
+        JobProgress::Progress {
+          step,
+          percent,
+          speed,
+          time_str,
+        } => {
+          if let Some(pb) = &pb {
+            pb.set_position((percent.clamp(0.0, 1.0) * 1000.0).round() as u64);
+            pb.set_message(format_step_msg(
+              step,
+              speed.as_deref(),
+              time_str.as_deref(),
+            ));
           }
-          QueueEventKind::Progress(JobProgress::Starting(step)) => {
-            if !*quiet {
-              let _guard = print_lock.lock().unwrap();
-              eprintln!("[{short_name}] Step: {}", step.name());
-            }
-          }
-          QueueEventKind::Progress(JobProgress::Progress { .. }) => {}
-          QueueEventKind::Progress(JobProgress::Log(line)) => {
-            if *verbose && !*quiet {
-              let _guard = print_lock.lock().unwrap();
-              if event.total_items > 1 {
+        }
+        JobProgress::Log(line) => {
+          if verbose {
+            sink.with_stderr(|| {
+              if job.total > 1 {
                 eprintln!("[{short_name}] {line}");
               } else {
                 eprintln!("{line}");
               }
-            }
-          }
-          QueueEventKind::Progress(JobProgress::Completed) => {
-            if !*quiet {
-              let _guard = print_lock.lock().unwrap();
-              eprintln!(
-                "Done [{}/{}]: {} -> {}",
-                event.item_index + 1,
-                event.total_items,
-                short_name,
-                event.output_path
-              );
-            }
-          }
-          QueueEventKind::Progress(JobProgress::Failed(err)) => {
-            let logs = if *verbose && !*quiet {
-              Vec::new()
-            } else {
-              state
-                .lock()
-                .unwrap()
-                .item(event.id)
-                .map(|item| item.logs.clone())
-                .unwrap_or_default()
-            };
-            let _guard = print_lock.lock().unwrap();
-            print_failure(
-              event.item_index,
-              event.total_items,
-              &event.input_path,
-              &err,
-              &logs,
-            );
-          }
-          QueueEventKind::JobCancelled => {
-            if !*quiet {
-              let _guard = print_lock.lock().unwrap();
-              eprintln!(
-                "Cancelled [{}/{}]: {short_name}",
-                event.item_index + 1,
-                event.total_items
-              );
-            }
+            });
+          } else {
+            logs.lock().unwrap().push(line);
           }
         }
+      },
+    ))
+  };
+
+  if let Some(pb) = pb {
+    pb.finish_and_clear();
+  }
+  sink.advance_overall();
+
+  let (succeeded, err_msg) = match result {
+    Some(Ok(())) => (true, None),
+    Some(Err(err)) => (false, Some(err.to_string())),
+    None => (false, None),
+  };
+
+  let outcome = state.lock().unwrap().finish_job(
+    job.index,
+    succeeded,
+    job.process.is_cancelled(),
+    fail_fast,
+  );
+
+  match outcome {
+    JobFinish::Completed => {
+      if !quiet {
+        sink.with_stderr(|| {
+          eprintln!(
+            "Done [{}/{}]: {} -> {}",
+            job.index + 1,
+            job.total,
+            short_name,
+            job.output_path
+          );
+        });
       }
     }
-  }
-
-  fn finish(&self) {
-    if let Self::Interactive {
-      overall: Some(ov),
-      bars,
-      ..
-    } = self
-    {
-      for (_, pb) in bars.lock().unwrap().drain() {
-        pb.finish_and_clear();
+    JobFinish::Failed(to_cancel) => {
+      for proc in to_cancel {
+        proc.cancel();
       }
-      ov.finish_and_clear();
-    } else if let Self::Interactive { bars, .. } = self {
-      for (_, pb) in bars.lock().unwrap().drain() {
-        pb.finish_and_clear();
+      let logs = logs.into_inner().unwrap();
+      sink.with_stderr(|| {
+        print_failure(
+          job.index,
+          job.total,
+          &job.input_path,
+          err_msg.as_deref().unwrap_or("unknown error"),
+          &logs,
+        );
+      });
+    }
+    JobFinish::Cancelled => {
+      if !quiet {
+        sink.with_stderr(|| {
+          eprintln!(
+            "Cancelled [{}/{}]: {short_name}",
+            job.index + 1,
+            job.total,
+          );
+        });
       }
     }
   }
@@ -499,22 +494,12 @@ pub fn run(
   };
 
   if let Some(export_path) = &cli.export_preset {
-    if let Some(parent) = export_path.parent() {
-      if !parent.as_os_str().is_empty() && !parent.exists() {
-        if let Err(err) = fs::create_dir_all(parent) {
-          eprintln!(
-            "Error: failed to create directory '{}': {err}",
-            parent.display()
-          );
-          return 1;
-        }
-      }
-    }
-    if let Err(err) = fs::write(export_path, audio_settings.to_ini()) {
-      eprintln!(
-        "Error: failed to write preset '{}': {err}",
-        export_path.display()
-      );
+    if let Err(err) = ensure_parent_dir(export_path).and_then(|()| {
+      fs::write(export_path, audio_settings.to_ini()).with_context(|| {
+        format!("failed to write preset '{}'", export_path.display())
+      })
+    }) {
+      eprintln!("Error: {err:#}");
       return 1;
     }
     if !cli.quiet {
@@ -525,9 +510,9 @@ pub fn run(
     }
   }
 
-  let total_items = {
+  let (total_items, worker_count) = {
     let mut guard = state.lock().unwrap();
-    if let Err(err) = prepare_queue(&cli, &mut guard, &audio_settings) {
+    if let Err(err) = prepare_queue(&cli, &mut guard) {
       eprintln!("Error: {err:#}");
       return 1;
     }
@@ -535,37 +520,26 @@ pub fn run(
       print_dry_run(&cli, &guard, &audio_settings);
       return 0;
     }
-    guard.queue.len()
+    (guard.queue.len(), guard.worker_count())
   };
 
-  let is_tty = std::io::stderr().is_terminal();
-  let sink = if !cli.quiet && is_tty {
-    let multi = MultiProgress::new();
-    let overall = (total_items > 1).then(|| {
-      let pb = multi.add(ProgressBar::new(total_items as u64));
-      pb.set_style(overall_bar_style());
-      pb.set_prefix("Total");
-      pb.tick();
-      pb
-    });
-    OutputSink::Interactive {
-      multi,
-      overall,
-      bars: Mutex::new(HashMap::new()),
-      verbose: cli.verbose,
-      state: &state,
-    }
-  } else {
-    OutputSink::Plain {
-      print_lock: Mutex::new(()),
-      verbose: cli.verbose,
-      quiet: cli.quiet,
-      state: &state,
-    }
+  let settings = RenderSettings {
+    audio: audio_settings,
+    ffmpeg_path: Arc::from(cli.ffmpeg.as_str()),
   };
+  let sink = OutputSink::new(total_items, cli.verbose, cli.quiet);
 
   let started = Instant::now();
-  AppState::run(&state, cli.fail_fast, &|event| sink.handle_event(event));
+  thread::scope(|scope| {
+    for _ in 0..worker_count {
+      scope.spawn(|| loop {
+        let Some(job) = state.lock().unwrap().claim_next_pending() else {
+          break;
+        };
+        run_job(&state, &settings, job, cli.fail_fast, &sink);
+      });
+    }
+  });
   sink.finish();
   let elapsed = started.elapsed();
 
@@ -578,7 +552,7 @@ pub fn run(
     for item in &guard.queue {
       match item.status {
         QueueItemStatus::Completed => completed += 1,
-        QueueItemStatus::Failed(_) => failed += 1,
+        QueueItemStatus::Failed => failed += 1,
         QueueItemStatus::Cancelled => cancelled += 1,
         QueueItemStatus::Pending | QueueItemStatus::Processing => pending += 1,
       }

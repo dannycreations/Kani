@@ -85,3 +85,22 @@ index = 1
   let result = AudioSettings::from_ini(ini);
   assert!(result.is_err());
 }
+
+#[test]
+fn test_ini_non_sequential_track_fails() {
+  let ini = "\
+[audio]
+single_track = false
+
+[track.0]
+name = Mic
+index = 1
+offset = -2.0
+
+[track.2]
+name = Game
+index = 0
+offset = -22.0
+";
+  assert!(AudioSettings::from_ini(ini).is_err());
+}

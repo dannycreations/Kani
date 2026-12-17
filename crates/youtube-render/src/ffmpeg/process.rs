@@ -46,10 +46,10 @@ impl Step<'_> {
 
 type SharedChild = Arc<Mutex<Option<Child>>>;
 
-pub(crate) static ACTIVE_CHILDREN: LazyLock<Mutex<Vec<SharedChild>>> =
+static ACTIVE_CHILDREN: LazyLock<Mutex<Vec<SharedChild>>> =
   LazyLock::new(|| Mutex::new(Vec::new()));
 
-pub fn register_child(handle: SharedChild) {
+fn register_child(handle: SharedChild) {
   if let Ok(mut lock) = ACTIVE_CHILDREN.lock() {
     lock.push(handle);
   }
@@ -106,6 +106,10 @@ impl RenderProcess {
     }
   }
 
+  pub fn is_cancelled(&self) -> bool {
+    self.cancelled.load(Ordering::SeqCst)
+  }
+
   pub fn cancel(&self) {
     self.cancelled.store(true, Ordering::SeqCst);
     // `Drop` calls this, so a poisoned lock must not panic a second time.
@@ -122,7 +126,7 @@ impl RenderProcess {
     on_progress: &(dyn Fn(JobProgress) + Send + Sync),
     on_line: &mut dyn FnMut(&str),
   ) -> Result<()> {
-    if self.cancelled.load(Ordering::SeqCst) {
+    if self.is_cancelled() {
       return Err(anyhow!("Job was cancelled."));
     }
 
@@ -152,7 +156,7 @@ impl RenderProcess {
 
     {
       let mut lock = self.child_handle.lock().unwrap();
-      if self.cancelled.load(Ordering::SeqCst) {
+      if self.is_cancelled() {
         let _ = child.kill();
         let _ = child.wait();
         return Err(anyhow!("Job was cancelled."));
@@ -248,7 +252,7 @@ impl RenderProcess {
     };
     let status = child.wait()?;
 
-    if self.cancelled.load(Ordering::SeqCst) {
+    if self.is_cancelled() {
       return Err(anyhow!("Job was cancelled."));
     }
 
@@ -368,7 +372,7 @@ impl RenderProcess {
     }
 
     let volumes = if let Some(computed) =
-      track::compute_mix_volumes(&settings.audio, &track_stats)
+      track::compute_mix_volumes(audio_tracks, &track_stats)
     {
       step.log("Computed volume adjustments:");
       for ((vol, stats), track) in
@@ -489,12 +493,7 @@ impl RenderProcess {
     let volumes = mix.map(|(vols, _)| vols.as_slice());
     let (audio_filter, master_gain) = match mix {
       Some((vols, stats)) => {
-        let gain = track::compute_master_gain(
-          &settings.audio,
-          stats,
-          vols,
-          res.input_i,
-        );
+        let gain = track::compute_master_gain(stats, vols, res.input_i);
         (track::master_filter(gain), Some(gain))
       }
       None => (
@@ -532,21 +531,6 @@ impl RenderProcess {
   }
 
   pub fn execute(
-    &self,
-    input_file: &str,
-    output_file: &str,
-    settings: &RenderSettings,
-    on_progress: &(dyn Fn(JobProgress) + Send + Sync),
-  ) -> Result<()> {
-    let res =
-      self.execute_inner(input_file, output_file, settings, on_progress);
-    if let Err(ref err) = res {
-      on_progress(JobProgress::Failed(Arc::from(err.to_string())));
-    }
-    res
-  }
-
-  fn execute_inner(
     &self,
     input_file: &str,
     output_file: &str,
@@ -600,9 +584,6 @@ impl RenderProcess {
       &loudnorm_res,
       mix_result.as_ref(),
       &encode_step,
-    )?;
-
-    on_progress(JobProgress::Completed);
-    Ok(())
+    )
   }
 }

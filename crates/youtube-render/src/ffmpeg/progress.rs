@@ -40,8 +40,6 @@ pub enum JobProgress {
     speed: Option<Arc<str>>,
     time_str: Option<Arc<str>>,
   },
-  Completed,
-  Failed(Arc<str>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
