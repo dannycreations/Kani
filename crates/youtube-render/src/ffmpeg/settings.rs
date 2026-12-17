@@ -30,7 +30,7 @@ struct PartialTrack<'a> {
 
 impl AudioSettings {
   pub fn from_preset(preset: &Preset) -> Self {
-    let mut tracks: Vec<TrackConfig> = preset
+    let tracks = preset
       .tracks
       .iter()
       .map(|t| TrackConfig {
@@ -39,7 +39,6 @@ impl AudioSettings {
         offset: t.default_offset,
       })
       .collect();
-    tracks.sort_by_key(|t| t.index);
     Self {
       single_track: false,
       tracks,

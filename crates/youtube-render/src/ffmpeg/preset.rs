@@ -27,7 +27,7 @@ static BUILTINS: &[Preset] = &[Preset {
     TrackDef {
       name: "Game",
       index: 0,
-      default_offset: -16.0,
+      default_offset: -22.0,
     },
   ],
 }];

@@ -22,11 +22,16 @@ fn add_file_seeds_settings_from_the_default_preset() {
   let settings = &state.queue[0].settings;
   assert!(!settings.single_track);
   assert_eq!(settings.tracks.len(), 3);
-  // The preset lists Mic/Discord/Game, sorted into input-stream order.
-  assert_eq!(&*settings.tracks[0].name, "Game");
-  assert_eq!(settings.tracks[0].offset, -16.0);
-  assert_eq!(&*settings.tracks[2].name, "Discord");
-  assert_eq!(settings.tracks[2].offset, -6.0);
+  // Preserves preset mix-priority order: Mic -> Discord -> Game.
+  assert_eq!(&*settings.tracks[0].name, "Mic");
+  assert_eq!(settings.tracks[0].index, 1);
+  assert_eq!(settings.tracks[0].offset, -2.0);
+  assert_eq!(&*settings.tracks[1].name, "Discord");
+  assert_eq!(settings.tracks[1].index, 2);
+  assert_eq!(settings.tracks[1].offset, -6.0);
+  assert_eq!(&*settings.tracks[2].name, "Game");
+  assert_eq!(settings.tracks[2].index, 0);
+  assert_eq!(settings.tracks[2].offset, -22.0);
 }
 
 #[test]

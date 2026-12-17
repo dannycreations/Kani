@@ -1,6 +1,9 @@
 use std::sync::Arc;
 
-use super::{append_filter_args, compute_mix_volumes, TrackStats};
+use super::{
+  append_filter_args, compute_master_gain, compute_mix_volumes, master_filter,
+  TrackStats,
+};
 use crate::ffmpeg::settings::{AudioSettings, TrackConfig};
 
 fn three_track_settings(
@@ -30,69 +33,100 @@ fn three_track_settings(
   }
 }
 
+fn stats(lufs: f32, peak: f32) -> TrackStats {
+  TrackStats {
+    integrated_lufs: Some(lufs),
+    true_peak_db: Some(peak),
+  }
+}
+
 #[test]
 fn test_compute_mix_hierarchy() {
   let settings = three_track_settings(-2.0, -6.0, -16.0);
 
-  // Helper closure: builds track stats in preset order
-  // (Mic=index 0, Discord=index 1, Game=index 2) and computes volumes.
-  let compute = |mm: f32, dm: f32, gm: f32| {
-    let track_stats = vec![
-      TrackStats {
-        mean: Some(mm),
-        ..Default::default()
-      },
-      TrackStats {
-        mean: Some(dm),
-        ..Default::default()
-      },
-      TrackStats {
-        mean: Some(gm),
-        ..Default::default()
-      },
-    ];
-
-    let computed = compute_mix_volumes(&settings, &track_stats).unwrap();
-    (computed[0], computed[1], computed[2]) // (mic_vol, discord_vol, game_vol)
+  let compute = |m: (f32, f32), d: (f32, f32), g: (f32, f32)| {
+    let computed = compute_mix_volumes(
+      &settings,
+      &[stats(m.0, m.1), stats(d.0, d.1), stats(g.0, g.1)],
+    )
+    .unwrap();
+    (computed[0], computed[1], computed[2])
   };
 
-  // Case 1: Normal levels
-  let (mic_vol, discord_vol, game_vol) = compute(-20.0, -25.0, -30.0);
-  assert_eq!(mic_vol, -2.0);
-  assert_eq!(discord_vol, -1.0);
-  assert_eq!(game_vol, -6.0);
+  // Case 1: Normal levels within headroom (no shift needed)
+  assert_eq!(
+    compute((-20.0, -8.0), (-25.0, -12.0), (-30.0, -16.0)),
+    (0.0, 1.0, -4.0)
+  );
 
-  // Case 2: Quiet tracks (needs boosting, but still active)
-  let (mic_vol, discord_vol, game_vol) = compute(-20.0, -35.0, -40.0);
-  assert_eq!(mic_vol, -2.0);
-  assert_eq!(discord_vol, 9.0);
-  assert_eq!(game_vol, 4.0);
+  // Case 2: Quiet tracks boosted cleanly up to headroom limit
+  assert_eq!(
+    compute((-38.0, -24.0), (-42.0, -28.0), (-44.0, -30.0)),
+    (18.0, 18.0, 10.0)
+  );
 
-  // Case 3: Extreme quiet/silence (hitting the boost limit)
-  let (mic_vol, discord_vol, game_vol) = compute(-20.0, -90.0, -30.0);
-  // Discord at -90.0 (< -45.0) is muted: gets default offset -6.0.
-  // The hierarchy reference level is preserved at -26.0.
-  assert_eq!(mic_vol, -2.0);
-  assert_eq!(discord_vol, -6.0);
-  assert_eq!(game_vol, -6.0);
+  // Case 3: Hot peaks shifted uniformly so relative offsets hold without clipping
+  assert_eq!(
+    compute((-28.0, -6.0), (-28.0, -6.0), (-30.0, -5.9)),
+    (0.0, -4.0, -12.0)
+  );
 
-  // Case 4: Extreme loud (checking clamp to -100)
-  let (mic_vol, discord_vol, game_vol) = compute(-50.0, 0.0, 0.0);
-  // Mic at -50.0 (< -45.0) is muted. Reference = -20.0 + (-2.0) = -22.0.
-  // Discord at 0.0 (active). Target = -22 - 4 = -26.0. Vol = -26.0.
-  // Game at 0.0 (active). Target = -26 - 10 = -36.0. Vol = -36.0.
-  assert_eq!(mic_vol, -2.0);
-  assert_eq!(discord_vol, -26.0);
-  assert_eq!(game_vol, -36.0);
+  // Case 4: Muted middle track (Discord silent) keeps Mic/Game exact
+  assert_eq!(
+    compute((-20.0, -8.0), (-70.0, f32::NEG_INFINITY), (-30.0, -16.0)),
+    (0.0, -6.0, -4.0)
+  );
 
-  // Case 5: Mic muted, Discord/Game active
-  let (mic_vol, discord_vol, game_vol) = compute(-90.0, -25.0, -30.0);
-  // mm = -90.0 (muted). mic_ref_post = -22.0.
-  // dm = -25.0 (active). discord_target = -26.0. discord_vol = -1.0.
-  // gm = -30.0 (active). game_target = -36.0. game_vol = -6.0.
-  assert_eq!(mic_vol, -2.0);
-  assert_eq!(discord_vol, -1.0);
-  assert_eq!(game_vol, -6.0);
+  // Case 5: Primary track (Mic) muted -> dynamically anchors on Discord
+  assert_eq!(
+    compute((-70.0, f32::NEG_INFINITY), (-25.0, -10.0), (-18.0, -3.0)),
+    (-2.0, 4.0, -13.0)
+  );
+
+  // Case 6: Sub-floor LUFS with stray peak is safely capped below -6 dBTP
+  let zero_offset_game = three_track_settings(-2.0, -6.0, 0.0);
+  let capped = compute_mix_volumes(
+    &zero_offset_game,
+    &[stats(-20.0, -8.0), stats(-25.0, -12.0), stats(-70.0, -2.0)],
+  )
+  .unwrap();
+  assert_eq!(capped, [0.0, 1.0, -4.0]);
+
+  // Case 7: All tracks silent -> attenuates by offsets only
+  assert_eq!(
+    compute(
+      (-70.0, f32::NEG_INFINITY),
+      (-70.0, f32::NEG_INFINITY),
+      (-70.0, f32::NEG_INFINITY),
+    ),
+    (-2.0, -6.0, -16.0)
+  );
+}
+
+#[test]
+fn test_compute_master_gain() {
+  let settings = three_track_settings(-2.0, -6.0, -22.0);
+  let track_stats =
+    [stats(-26.1, -6.0), stats(-25.4, -6.0), stats(-38.8, -4.2)];
+  let vols = [0.0, -4.7, -7.3];
+
+  // Sparse speech pulls mixed_i to -43 LUFS, but gain is capped by
+  // Mic's active level (-26.1 LUFS -> -14.0 LUFS = +12.1 dB).
+  assert!(
+    (compute_master_gain(&settings, &track_stats, &vols, -43.0) - 12.1).abs()
+      < 0.01
+  );
+
+  // Overlapping speech louder than -14 LUFS attenuates cleanly.
+  assert!(
+    (compute_master_gain(&settings, &track_stats, &vols, -11.0) - (-3.0)).abs()
+      < 0.01
+  );
+
+  assert_eq!(
+    master_filter(12.1),
+    "volume=12.10dB,alimiter=level=false:limit=0.841:attack=5:release=50:latency=true"
+  );
 }
 
 #[test]

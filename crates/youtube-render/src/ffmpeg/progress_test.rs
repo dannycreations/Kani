@@ -1,6 +1,6 @@
 use super::{
-  extract_loudnorm_val, parse_duration, parse_volume_detect, ProgressInfo,
-  VolumeDetectInfo, VolumeType,
+  extract_loudnorm_val, parse_duration, Ebur128Metric, Ebur128MetricKind,
+  Ebur128Parser, ProgressInfo,
 };
 
 #[test]
@@ -14,28 +14,70 @@ fn test_parse_duration() {
 }
 
 #[test]
-fn test_parse_volume_detect() {
+fn test_parse_ebur128_summary_across_tracks() {
+  let lines = [
+    "[Parsed_ebur128_0 @ 0x123] Summary:",
+    "  Integrated loudness:",
+    "    I:         -24.3 LUFS",
+    "    Threshold: -34.7 LUFS",
+    "  Loudness range:",
+    "    LRA:         6.5 LU",
+    "    Threshold: -44.6 LUFS",
+    "  True peak:",
+    "    Peak:       -5.9 dBFS",
+    "[Parsed_ebur128_1 @ 0x456] Summary:",
+    "  Integrated loudness:",
+    "    I:         -70.0 LUFS",
+    "    Threshold:   0.0 LUFS",
+    "  True peak:",
+    "    Peak:      -inf dBFS",
+    "[Parsed_ebur128_2 @ 0x789] Summary:",
+    "[Parsed_ebur128_2 @ 0x789]   Integrated loudness:",
+    "[Parsed_ebur128_2 @ 0x789]     I:         -18.4 LUFS",
+    "[Parsed_ebur128_2 @ 0x789]   Sample peak:",
+    "[Parsed_ebur128_2 @ 0x789]     Peak:       -2.0 dBFS",
+    "[Parsed_ebur128_2 @ 0x789]   True peak:",
+    "[Parsed_ebur128_2 @ 0x789]     Peak:       -1.3 dBFS",
+  ];
+
+  let mut parser = Ebur128Parser::default();
+  let parsed: Vec<_> =
+    lines.iter().filter_map(|l| parser.parse_line(l)).collect();
+
   assert_eq!(
-    parse_volume_detect(
-      "[Parsed_volumedetect_0 @ 0x123] mean_volume: -24.3 dB"
-    ),
-    Some(VolumeDetectInfo {
-      track_index: 0,
-      volume_type: VolumeType::Mean,
-      volume_db: -24.3,
-    })
-  );
-  assert_eq!(
-    parse_volume_detect("[Parsed_volumedetect_2 @ 0x456] max_volume: -0.1 dB"),
-    Some(VolumeDetectInfo {
-      track_index: 2,
-      volume_type: VolumeType::Max,
-      volume_db: -0.1,
-    })
-  );
-  assert_eq!(
-    parse_volume_detect("[Parsed_someotherfilter] mean_volume: -24.3 dB"),
-    None
+    parsed,
+    [
+      Ebur128Metric {
+        track_index: 0,
+        kind: Ebur128MetricKind::IntegratedLufs,
+        value: -24.3,
+      },
+      Ebur128Metric {
+        track_index: 0,
+        kind: Ebur128MetricKind::TruePeakDb,
+        value: -5.9,
+      },
+      Ebur128Metric {
+        track_index: 1,
+        kind: Ebur128MetricKind::IntegratedLufs,
+        value: -70.0,
+      },
+      Ebur128Metric {
+        track_index: 1,
+        kind: Ebur128MetricKind::TruePeakDb,
+        value: f32::NEG_INFINITY,
+      },
+      Ebur128Metric {
+        track_index: 2,
+        kind: Ebur128MetricKind::IntegratedLufs,
+        value: -18.4,
+      },
+      Ebur128Metric {
+        track_index: 2,
+        kind: Ebur128MetricKind::TruePeakDb,
+        value: -1.3,
+      },
+    ]
   );
 }
 

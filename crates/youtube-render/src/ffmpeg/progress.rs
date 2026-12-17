@@ -44,17 +44,92 @@ pub enum JobProgress {
   Failed(Arc<str>),
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub enum VolumeType {
-  Mean,
-  Max,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ebur128MetricKind {
+  IntegratedLufs,
+  TruePeakDb,
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct VolumeDetectInfo {
+pub struct Ebur128Metric {
   pub track_index: usize,
-  pub volume_type: VolumeType,
-  pub volume_db: f32,
+  pub kind: Ebur128MetricKind,
+  pub value: f32,
+}
+
+#[derive(Debug, Default)]
+pub struct Ebur128Parser {
+  current_track: Option<usize>,
+  in_true_peak: bool,
+}
+
+fn parse_db_token(rest: &str) -> Option<f32> {
+  let val: f32 = rest.split_whitespace().next()?.parse().ok()?;
+  (!val.is_nan()).then_some(val)
+}
+
+impl Ebur128Parser {
+  pub fn parse_line(&mut self, line: &str) -> Option<Ebur128Metric> {
+    if let Some((_, after_prefix)) = line.split_once("ebur128_") {
+      if line.contains("Summary:") {
+        let end_digits = after_prefix
+          .find(|c: char| !c.is_ascii_digit())
+          .unwrap_or(after_prefix.len());
+        if end_digits > 0 {
+          if let Ok(idx) = after_prefix[..end_digits].parse::<usize>() {
+            self.current_track = Some(idx);
+            self.in_true_peak = false;
+            return None;
+          }
+        }
+      }
+    }
+
+    let track_index = self.current_track?;
+    let trimmed = line.trim();
+    let body = trimmed
+      .strip_prefix('[')
+      .and_then(|s| s.split_once(']'))
+      .map_or(trimmed, |(_, rest)| rest.trim());
+
+    if body == "True peak:" {
+      self.in_true_peak = true;
+      return None;
+    }
+    if matches!(
+      body,
+      "Integrated loudness:" | "Loudness range:" | "Sample peak:"
+    ) {
+      self.in_true_peak = false;
+      return None;
+    }
+
+    if let Some(rest) = body.strip_prefix("I:") {
+      return parse_db_token(rest).map(|value| Ebur128Metric {
+        track_index,
+        kind: Ebur128MetricKind::IntegratedLufs,
+        value,
+      });
+    }
+
+    if self.in_true_peak {
+      if let Some(rest) = body.strip_prefix("Peak:") {
+        self.in_true_peak = false;
+        return parse_db_token(rest).map(|value| Ebur128Metric {
+          track_index,
+          kind: Ebur128MetricKind::TruePeakDb,
+          value,
+        });
+      }
+    }
+
+    if trimmed.starts_with('[') && !line.contains("ebur128_") {
+      self.current_track = None;
+      self.in_true_peak = false;
+    }
+
+    None
+  }
 }
 
 pub fn extract_loudnorm_val(line: &str, key: &str) -> Option<f32> {
@@ -78,32 +153,6 @@ pub fn parse_duration(line: &str) -> Option<f32> {
     .next()
     .is_none()
     .then_some(hours * 3600.0 + minutes * 60.0 + seconds)
-}
-
-pub fn parse_volume_detect(line: &str) -> Option<VolumeDetectInfo> {
-  let (_, after_prefix) = line.split_once("volumedetect_")?;
-  let end_digits = after_prefix
-    .find(|c: char| !c.is_ascii_digit())
-    .unwrap_or(after_prefix.len());
-  if end_digits == 0 {
-    return None;
-  }
-  let track_index: usize = after_prefix[..end_digits].parse().ok()?;
-
-  let (volume_type, rest) =
-    if let Some((_, s)) = line.split_once("mean_volume:") {
-      (VolumeType::Mean, s)
-    } else {
-      let (_, s) = line.split_once("max_volume:")?;
-      (VolumeType::Max, s)
-    };
-
-  let volume_db: f32 = rest.split_whitespace().next()?.parse().ok()?;
-  Some(VolumeDetectInfo {
-    track_index,
-    volume_type,
-    volume_db,
-  })
 }
 
 #[derive(Debug, Clone, Default)]

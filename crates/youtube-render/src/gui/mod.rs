@@ -145,6 +145,60 @@ impl RenderApp {
       .map(|(_, inputs)| inputs.as_slice())
   }
 
+  #[inline(never)]
+  fn create_track_input(
+    &self,
+    id: usize,
+    track_idx: usize,
+    offset: f32,
+    window: &mut Window,
+    cx: &mut Context<Self>,
+  ) -> Entity<InputState> {
+    let input_state = cx.new(|cx| {
+      InputState::new(window, cx).default_value(format!("{:.0}", offset))
+    });
+
+    cx.subscribe_in(
+      &input_state,
+      window,
+      move |this, input_entity, event, window, cx| match event {
+        InputEvent::Change => {
+          let val_str = input_entity.read(cx).value();
+          if let Ok(val) = val_str.parse::<f32>() {
+            let clamped_val = val.clamp(-30.0, 0.0);
+            let mut state = this.state.lock().unwrap();
+            if let Some(item) = state.item_mut(id) {
+              if let Some(tc) = item.settings.tracks.get_mut(track_idx) {
+                tc.offset = clamped_val;
+              }
+            }
+            cx.notify();
+          }
+        }
+        InputEvent::Blur | InputEvent::PressEnter { .. } => {
+          let current_offset = {
+            let state = this.state.lock().unwrap();
+            state
+              .item(id)
+              .and_then(|item| item.settings.tracks.get(track_idx))
+              .map(|tc| tc.offset)
+          };
+          if let Some(current_offset) = current_offset {
+            input_entity.update(cx, |input, cx| {
+              input.set_value(format!("{:.0}", current_offset), window, cx);
+            });
+            cx.notify();
+          }
+        }
+        _ => {}
+      },
+    )
+    .detach();
+
+    input_state
+  }
+
+  #[inline(never)]
   pub(super) fn expand_job(
     &mut self,
     id: usize,
@@ -161,49 +215,13 @@ impl RenderApp {
 
     let mut inputs = Vec::with_capacity(tracks.len());
     for (track_idx, track_config) in tracks.iter().enumerate() {
-      let input_state = cx.new(|cx| {
-        InputState::new(window, cx)
-          .default_value(format!("{:.0}", track_config.offset))
-      });
-
-      cx.subscribe_in(
-        &input_state,
+      inputs.push(self.create_track_input(
+        id,
+        track_idx,
+        track_config.offset,
         window,
-        move |this, input_entity, event, window, cx| match event {
-          InputEvent::Change => {
-            let val_str = input_entity.read(cx).value();
-            if let Ok(val) = val_str.parse::<f32>() {
-              let clamped_val = val.clamp(-30.0, 0.0);
-              let mut state = this.state.lock().unwrap();
-              if let Some(item) = state.item_mut(id) {
-                if let Some(tc) = item.settings.tracks.get_mut(track_idx) {
-                  tc.offset = clamped_val;
-                }
-              }
-              cx.notify();
-            }
-          }
-          InputEvent::Blur | InputEvent::PressEnter { .. } => {
-            let current_offset = {
-              let state = this.state.lock().unwrap();
-              state
-                .item(id)
-                .and_then(|item| item.settings.tracks.get(track_idx))
-                .map(|tc| tc.offset)
-            };
-            if let Some(current_offset) = current_offset {
-              input_entity.update(cx, |input, cx| {
-                input.set_value(format!("{:.0}", current_offset), window, cx);
-              });
-              cx.notify();
-            }
-          }
-          _ => {}
-        },
-      )
-      .detach();
-
-      inputs.push(input_state);
+        cx,
+      ));
     }
 
     self.expanded_job = Some((id, inputs));
@@ -227,9 +245,7 @@ impl Render for RenderApp {
 
     // Only the visible tab is built; the queue panel alone walks every item.
     let panel = match self.active_tab {
-      AppTab::Queue => self
-        .render_queue_panel(window, &state, cx)
-        .into_any_element(),
+      AppTab::Queue => self.render_queue_panel(window, &state, cx),
       AppTab::Settings => {
         self.render_settings_panel(&state, cx).into_any_element()
       }

@@ -17,7 +17,8 @@ use anyhow::{anyhow, Result};
 
 use crate::ffmpeg::{
   progress::{
-    self, JobProgress, LoudnormResult, ProgressInfo, StepType, VolumeType,
+    self, Ebur128MetricKind, Ebur128Parser, JobProgress, LoudnormResult,
+    ProgressInfo, StepType,
   },
   settings::RenderSettings,
   track::{self, TrackStats},
@@ -202,7 +203,7 @@ impl RenderProcess {
 
       loop {
         buf.clear();
-        // Read lines terminated by '\n' or '\r' (used by volume detection and progress output).
+        // Read lines terminated by '\n' or '\r' (used by ebur128/loudnorm and progress output).
         let bytes_read = match reader.read_until(b'\n', &mut buf) {
           Ok(0) => break,
           Ok(n) => n,
@@ -305,14 +306,16 @@ impl RenderProcess {
     input_file: &str,
     settings: &RenderSettings,
     step: &Step,
-  ) -> Result<Vec<f32>> {
+  ) -> Result<(Vec<f32>, Vec<TrackStats>)> {
     let audio_tracks = &settings.audio.tracks;
     let track_count = audio_tracks.len();
 
     let filter = audio_tracks
       .iter()
       .enumerate()
-      .map(|(i, t)| format!("[0:a:{}]volumedetect[a{}]", t.index, i))
+      .map(|(i, t)| {
+        format!("[0:a:{}]ebur128=peak=true:framelog=quiet[a{}]", t.index, i)
+      })
       .collect::<Vec<_>>()
       .join(";");
 
@@ -331,53 +334,71 @@ impl RenderProcess {
     mix_args.push("-".to_string());
 
     let mut track_stats = vec![TrackStats::default(); track_count];
+    let mut parser = Ebur128Parser::default();
     self.run_step(&settings.ffmpeg_path, &mix_args, step, &mut |line| {
-      let Some(info) = progress::parse_volume_detect(line) else {
+      let Some(metric) = parser.parse_line(line) else {
         return;
       };
-      let Some(stats) = track_stats.get_mut(info.track_index) else {
+      let Some(stats) = track_stats.get_mut(metric.track_index) else {
         return;
       };
-      match info.volume_type {
-        VolumeType::Mean => stats.mean = Some(info.volume_db),
-        VolumeType::Max => stats.peak = Some(info.volume_db),
+      match metric.kind {
+        Ebur128MetricKind::IntegratedLufs => {
+          stats.integrated_lufs = Some(metric.value);
+        }
+        Ebur128MetricKind::TruePeakDb => {
+          stats.true_peak_db = Some(metric.value);
+        }
       }
     })?;
 
-    let show_db = |value: Option<f32>| {
-      value.map_or_else(|| "-".to_owned(), |v| format!("{:.1} dBFS", v))
+    let show_val = |value: Option<f32>, unit: &str| match value {
+      Some(v) if v.is_finite() => format!("{:.1} {}", v, unit),
+      Some(_) => format!("-inf {}", unit),
+      None => "-".to_owned(),
     };
     for (i, stats) in track_stats.iter().enumerate() {
       step.log(format!(
-        "  {}  mean: {}   peak: {}",
-        &audio_tracks[i].name,
-        show_db(stats.mean),
-        show_db(stats.peak)
+        "  {}  loudness: {}   true peak: {}",
+        audio_tracks[i].name,
+        show_val(stats.integrated_lufs, "LUFS"),
+        show_val(stats.true_peak_db, "dBTP"),
       ));
     }
 
-    if let Some(computed) =
+    let volumes = if let Some(computed) =
       track::compute_mix_volumes(&settings.audio, &track_stats)
     {
       step.log("Computed volume adjustments:");
       for ((vol, stats), track) in
         computed.iter().zip(&track_stats).zip(audio_tracks)
       {
-        let Some(mean) = stats.mean else { continue };
+        let Some(lufs) = stats.integrated_lufs else {
+          continue;
+        };
+        let peak_note = match stats.true_peak_db {
+          Some(tp) if tp.is_finite() => {
+            format!("   (peak {:.1} dBTP)", tp + vol)
+          }
+          _ => String::new(),
+        };
         step.log(format!(
-          "  {:<9} {:.1}dB  ->  {:.1} dBFS mean",
+          "  {:<9} {:+.1} dB  ->  {:.1} LUFS{}",
           &*track.name,
           vol,
-          mean + vol
+          lufs + vol,
+          peak_note,
         ));
       }
-      Ok(computed)
+      computed
     } else {
       step.log(
         "Warning: track levels unreadable; falling back to 0dB adjustments",
       );
-      Ok(vec![0.0; track_count])
-    }
+      vec![0.0; track_count]
+    };
+
+    Ok((volumes, track_stats))
   }
 
   fn run_audio_analysis(
@@ -461,19 +482,36 @@ impl RenderProcess {
     output_file: &str,
     settings: &RenderSettings,
     res: &LoudnormResult,
-    volumes: Option<&[f32]>,
+    mix: Option<&(Vec<f32>, Vec<TrackStats>)>,
     step: &Step,
   ) -> Result<()> {
+    let volumes = mix.map(|(vols, _)| vols.as_slice());
+    let (audio_filter, master_gain) = match mix {
+      Some((vols, stats)) => {
+        let gain = track::compute_master_gain(
+          &settings.audio,
+          stats,
+          vols,
+          res.input_i,
+        );
+        (track::master_filter(gain), Some(gain))
+      }
+      None => (
+        format!(
+          "{DEFAULT_LOUDNORM_CONFIG}:measured_I={}:measured_LRA={}:measured_TP={}:measured_thresh={}:offset={}:linear=true",
+          res.input_i, res.input_lra, res.input_tp, res.input_thresh, res.target_offset
+        ),
+        None,
+      ),
+    };
+
     let mut encode_args =
       vec!["-y".to_string(), "-i".to_string(), input_file.to_string()];
     track::append_filter_args(
       &mut encode_args,
       &settings.audio.tracks,
       volumes,
-      &format!(
-        "{DEFAULT_LOUDNORM_CONFIG}:measured_I={}:measured_LRA={}:measured_TP={}:measured_thresh={}:offset={}:linear=true",
-        res.input_i, res.input_lra, res.input_tp, res.input_thresh, res.target_offset
-      ),
+      &audio_filter,
     );
 
     encode_args
@@ -481,6 +519,12 @@ impl RenderProcess {
     encode_args.push(output_file.to_string());
 
     self.run_step(&settings.ffmpeg_path, &encode_args, step, &mut |_| {})?;
+    if let Some(gain) = master_gain {
+      step.log(format!(
+        "  Master gain: {:+.1} dB (peak limit -1.5 dBFS)",
+        gain
+      ));
+    }
     step.log(format!("Output at {}", output_file));
 
     Ok(())
@@ -516,7 +560,7 @@ impl RenderProcess {
     let total = if single_track { 2 } else { 3 };
     let mut number = 1;
 
-    let volumes = if single_track {
+    let mix_result = if single_track {
       None
     } else {
       let step = Step {
@@ -538,7 +582,7 @@ impl RenderProcess {
     let loudnorm_res = self.run_audio_analysis(
       input_file,
       settings,
-      volumes.as_deref(),
+      mix_result.as_ref().map(|(vols, _)| vols.as_slice()),
       &analysis_step,
     )?;
 
@@ -553,7 +597,7 @@ impl RenderProcess {
       output_file,
       settings,
       &loudnorm_res,
-      volumes.as_deref(),
+      mix_result.as_ref(),
       &encode_step,
     )?;
 
