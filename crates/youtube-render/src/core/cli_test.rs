@@ -2,13 +2,7 @@ use std::{env, fs, path::PathBuf, process};
 
 use clap::Parser;
 
-use crate::{
-  core::{
-    cli::Cli,
-    runner::{job_bar_style, overall_bar_style},
-  },
-  ffmpeg::AudioSettings,
-};
+use crate::{core::cli::Cli, ffmpeg::AudioSettings};
 
 fn parse(args: &[&str]) -> std::result::Result<Cli, clap::Error> {
   let mut argv = vec!["youtube-render"];
@@ -92,10 +86,22 @@ fn custom_tracks_and_validation() {
   assert!(parse(&["a.mkv", "--track", "mixed:0:-2"]).is_err());
   assert!(parse(&["a.mkv", "--track", "Mic:0:5"]).is_err());
 
-  // Duplicate track names or stream indices fail on resolution.
+  // Duplicate track names or stream indices fail before applying overrides.
   let dup_idx =
     parse(&["a.mkv", "--track", "Mic:0:-2", "--track", "Game:0:-10"]).unwrap();
   assert!(dup_idx.resolve_audio_settings().is_err());
+
+  let dup_name_with_order = parse(&[
+    "a.mkv",
+    "--track",
+    "Mic:0:-2",
+    "--track",
+    "mic:1:-10",
+    "--track-order",
+    "0,1",
+  ])
+  .unwrap();
+  assert!(dup_name_with_order.resolve_audio_settings().is_err());
 }
 
 #[test]
@@ -163,10 +169,4 @@ fn preset_file_round_trip_with_single_and_multi_track_overrides() {
   );
 
   let _ = fs::remove_file(&path);
-}
-
-#[test]
-fn progress_bar_styles_construct_cleanly() {
-  let _ = job_bar_style();
-  let _ = overall_bar_style();
 }

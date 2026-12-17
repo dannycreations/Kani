@@ -1,6 +1,10 @@
-use std::{collections::BTreeMap, fmt::Write as _, sync::Arc};
+use std::{
+  collections::{BTreeMap, HashSet},
+  fmt::Write as _,
+  sync::Arc,
+};
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, bail, Result};
 
 use crate::ffmpeg::preset::Preset;
 
@@ -28,6 +32,26 @@ struct PartialTrack<'a> {
   offset: Option<&'a str>,
 }
 
+pub fn validate_track_name(name: &str) -> std::result::Result<(), String> {
+  if name.is_empty() {
+    return Err("track name cannot be empty".to_string());
+  }
+  if !name
+    .chars()
+    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+  {
+    return Err(format!(
+      "track name '{name}' may only contain ASCII letters, digits, '_', or '-'"
+    ));
+  }
+  if matches!(name.to_ascii_lowercase().as_str(), "mixed" | "out") {
+    return Err(format!(
+      "track name '{name}' is reserved for internal ffmpeg filter pads"
+    ));
+  }
+  Ok(())
+}
+
 impl AudioSettings {
   pub fn from_preset(preset: &Preset) -> Self {
     let tracks = preset
@@ -43,6 +67,30 @@ impl AudioSettings {
       single_track: false,
       tracks,
     }
+  }
+
+  pub fn validate(&self) -> Result<()> {
+    if !self.single_track && self.tracks.is_empty() {
+      bail!(
+        "multi-track mode requires at least one audio track (use --single-track or configure tracks)"
+      );
+    }
+
+    let mut seen_names = HashSet::with_capacity(self.tracks.len());
+    let mut seen_indices = HashSet::with_capacity(self.tracks.len());
+    for track in &self.tracks {
+      validate_track_name(&track.name).map_err(|e| anyhow!(e))?;
+      if !track.offset.is_finite() {
+        bail!("track '{}' has a non-finite offset", track.name);
+      }
+      if !seen_names.insert(track.name.to_ascii_lowercase()) {
+        bail!("duplicate track name '{}'", track.name);
+      }
+      if !seen_indices.insert(track.index) {
+        bail!("duplicate audio stream index {}", track.index);
+      }
+    }
+    Ok(())
   }
 
   pub fn to_ini(&self) -> String {
@@ -83,9 +131,10 @@ impl AudioSettings {
         let name = name.trim();
         section = if name == "audio" {
           Section::Audio
-        } else if let Some(n) =
-          name.strip_prefix("track.").and_then(|s| s.parse().ok())
-        {
+        } else if let Some(rest) = name.strip_prefix("track.") {
+          let n = rest
+            .parse()
+            .map_err(|_| anyhow!("invalid track section '[{}]'", name))?;
           Section::Track(n)
         } else {
           Section::Other
@@ -100,7 +149,11 @@ impl AudioSettings {
 
       match section {
         Section::Audio if key == "single_track" => {
-          single_track = val == "true";
+          single_track = match val {
+            "true" => true,
+            "false" => false,
+            _ => bail!("invalid boolean '{}' for 'single_track'", val),
+          };
         }
         Section::Track(n) => {
           let entry = raw_tracks.entry(n).or_default();
@@ -148,15 +201,17 @@ impl AudioSettings {
       });
     }
 
-    Ok(Self {
+    let settings = Self {
       single_track,
       tracks,
-    })
+    };
+    settings.validate()?;
+    Ok(settings)
   }
 }
 
 #[derive(Debug, Clone)]
 pub struct RenderSettings {
   pub audio: AudioSettings,
-  pub ffmpeg_path: Arc<str>,
+  pub ffmpeg_path: String,
 }

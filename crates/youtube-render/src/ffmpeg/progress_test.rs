@@ -133,7 +133,15 @@ fn test_progress_info_parsing() {
   assert_eq!(info.out_time.as_deref(), Some("00:00:10"));
   assert_eq!(info.speed.as_deref(), Some("250x"));
 
-  // Third block with some missing keys preserves previous values or handles missing ones correctly
+  // N/A or missing keys preserve the last real values
+  assert!(!info.parse_line("out_time_us=N/A"));
+  assert!(!info.parse_line("out_time=N/A"));
+  assert!(!info.parse_line("speed=N/A"));
+  assert!(info.parse_line("progress=continue"));
+  assert_eq!(info.out_time_us, Some(10000000));
+  assert_eq!(info.out_time.as_deref(), Some("00:00:10"));
+  assert_eq!(info.speed.as_deref(), Some("250x"));
+
   assert!(!info.parse_line("out_time_us=15000000"));
   assert!(info.parse_line("progress=end"));
   assert_eq!(info.out_time_us, Some(15000000));

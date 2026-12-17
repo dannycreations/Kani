@@ -73,6 +73,18 @@ fn is_same_path_normalizes_dot_segments() {
     Path::new("dir/sub/../video.mp4"),
     Path::new("dir/video.mp4")
   ));
+  assert!(is_same_path(
+    Path::new("../sub/../video.mp4"),
+    Path::new("../video.mp4")
+  ));
+  assert!(is_same_path(
+    Path::new("/../video.mp4"),
+    Path::new("/video.mp4")
+  ));
+  assert!(!is_same_path(
+    Path::new("../../video.mp4"),
+    Path::new("video.mp4")
+  ));
   assert!(!is_same_path(
     Path::new("dir/a.mp4"),
     Path::new("dir/b.mp4")

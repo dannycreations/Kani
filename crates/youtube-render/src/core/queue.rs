@@ -21,19 +21,21 @@ pub enum QueueItemStatus {
 }
 
 fn normalize_lexical(path: &Path) -> PathBuf {
-  let mut out = PathBuf::new();
+  let mut comps: Vec<Component<'_>> = Vec::new();
   for comp in path.components() {
     match comp {
       Component::CurDir => {}
-      Component::ParentDir => {
-        if !out.pop() {
-          out.push(comp);
+      Component::ParentDir => match comps.last() {
+        Some(Component::Normal(_)) => {
+          comps.pop();
         }
-      }
-      _ => out.push(comp),
+        Some(Component::RootDir) => {}
+        _ => comps.push(comp),
+      },
+      _ => comps.push(comp),
     }
   }
-  out
+  comps.into_iter().collect()
 }
 
 pub fn is_same_path(a: &Path, b: &Path) -> bool {

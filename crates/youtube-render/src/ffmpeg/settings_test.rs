@@ -104,3 +104,61 @@ offset = -22.0
 ";
   assert!(AudioSettings::from_ini(ini).is_err());
 }
+
+#[test]
+fn test_ini_validation_rejects_invalid_inputs() {
+  let bad_bool = "\
+[audio]
+single_track = yes
+";
+  assert!(AudioSettings::from_ini(bad_bool).is_err());
+
+  let bad_section = "\
+[audio]
+single_track = false
+
+[track.foo]
+name = Mic
+index = 0
+offset = -2.0
+";
+  assert!(AudioSettings::from_ini(bad_section).is_err());
+
+  let reserved_name = "\
+[audio]
+single_track = false
+
+[track.0]
+name = out
+index = 0
+offset = -2.0
+";
+  assert!(AudioSettings::from_ini(reserved_name).is_err());
+
+  let dup_index = "\
+[audio]
+single_track = false
+
+[track.0]
+name = Mic
+index = 0
+offset = -2.0
+
+[track.1]
+name = Game
+index = 0
+offset = -10.0
+";
+  assert!(AudioSettings::from_ini(dup_index).is_err());
+
+  let nan_offset = "\
+[audio]
+single_track = false
+
+[track.0]
+name = Mic
+index = 0
+offset = NaN
+";
+  assert!(AudioSettings::from_ini(nan_offset).is_err());
+}

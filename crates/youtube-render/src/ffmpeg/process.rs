@@ -1,11 +1,9 @@
 use std::{
-  borrow::Cow,
   collections::VecDeque,
   fmt::Write as _,
   io::{BufRead, BufReader},
   path::Path,
   process::{Child, Command, Stdio},
-  str::from_utf8,
   sync::{
     atomic::{AtomicBool, Ordering},
     Arc, LazyLock, Mutex, OnceLock,
@@ -81,6 +79,13 @@ pub fn kill_all_children() {
 
 struct ChildRegistrationGuard(SharedChild);
 
+impl ChildRegistrationGuard {
+  fn register(handle: SharedChild) -> Self {
+    register_child(Arc::clone(&handle));
+    Self(handle)
+  }
+}
+
 impl Drop for ChildRegistrationGuard {
   fn drop(&mut self) {
     deregister_child(&self.0);
@@ -122,8 +127,7 @@ impl RenderProcess {
     &self,
     ffmpeg_path: &str,
     args: &[String],
-    step: StepType,
-    on_progress: &(dyn Fn(JobProgress) + Send + Sync),
+    step: &Step,
     on_line: &mut dyn FnMut(&str),
   ) -> Result<()> {
     if self.is_cancelled() {
@@ -131,9 +135,9 @@ impl RenderProcess {
     }
 
     let mut child = Command::new(ffmpeg_path)
-      .args(args)
       // Ask ffmpeg for structured progress reports on stdout.
       .args(["-progress", "-"])
+      .args(args)
       .stdin(Stdio::null())
       .stdout(Stdio::piped())
       .stderr(Stdio::piped())
@@ -154,6 +158,8 @@ impl RenderProcess {
       .take()
       .ok_or_else(|| anyhow!("Failed to open stderr pipe."))?;
 
+    let _guard =
+      ChildRegistrationGuard::register(Arc::clone(&self.child_handle));
     {
       let mut lock = self.child_handle.lock().unwrap();
       if self.is_cancelled() {
@@ -163,9 +169,6 @@ impl RenderProcess {
       }
       *lock = Some(child);
     }
-
-    register_child(Arc::clone(&self.child_handle));
-    let _guard = ChildRegistrationGuard(Arc::clone(&self.child_handle));
 
     // ffmpeg reports the media duration once on stderr; the stdout reader needs
     // it to turn timestamps into a percentage.
@@ -194,8 +197,8 @@ impl RenderProcess {
             _ => 0.0,
           };
 
-          on_progress(JobProgress::Progress {
-            step,
+          (step.on_progress)(JobProgress::Progress {
+            step: step.kind,
             percent,
             speed: progress_info.speed.clone(),
             time_str: progress_info.out_time.clone(),
@@ -215,10 +218,7 @@ impl RenderProcess {
           Err(_) => break,
         };
 
-        let chunk = match from_utf8(&buf[..bytes_read]) {
-          Ok(s) => Cow::Borrowed(s),
-          Err(_) => String::from_utf8_lossy(&buf[..bytes_read]),
-        };
+        let chunk = String::from_utf8_lossy(&buf[..bytes_read]);
         for line in chunk.split('\r') {
           let trimmed = line.trim_end_matches('\n');
           if trimmed.is_empty() {
@@ -257,13 +257,13 @@ impl RenderProcess {
     }
 
     if !status.success() {
-      on_progress(JobProgress::Log(Arc::from(format!(
-        "Command: {} {} -progress -",
+      step.log(format!(
+        "Command: {} -progress - {}",
         ffmpeg_path,
         args.join(" ")
-      ))));
+      ));
       for line in &stderr_tail {
-        on_progress(JobProgress::Log(Arc::from(line.as_str())));
+        step.log(line.as_str());
       }
       let detail = stderr_tail
         .iter()
@@ -302,7 +302,7 @@ impl RenderProcess {
     ));
 
     self
-      .run_command(ffmpeg_path, args, step.kind, step.on_progress, on_line)
+      .run_command(ffmpeg_path, args, step, on_line)
       .map_err(|e| anyhow!("Step {} Failed: {}", step.number, e))
   }
 
@@ -419,6 +419,7 @@ impl RenderProcess {
       &settings.audio.tracks,
       volumes,
       &format!("{DEFAULT_LOUDNORM_CONFIG}:print_format=json"),
+      false,
     );
     analysis_args.push("-f".to_string());
     analysis_args.push("null".to_string());
@@ -512,6 +513,7 @@ impl RenderProcess {
       &settings.audio.tracks,
       volumes,
       &audio_filter,
+      true,
     );
 
     encode_args

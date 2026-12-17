@@ -127,15 +127,16 @@ fn test_compute_master_gain() {
 fn test_append_filter_args() {
   let tracks = three_tracks(-2.0, -6.0, -16.0);
 
-  let mut mixed = Vec::new();
+  let mut mixed_encode = Vec::new();
   append_filter_args(
-    &mut mixed,
+    &mut mixed_encode,
     &tracks,
     Some(&[-2.0, -1.0, -6.0]),
     "loudnorm=I=-14",
+    true,
   );
   assert_eq!(
-    mixed,
+    mixed_encode,
     [
       "-filter_complex",
       "[0:a:1]volume=-2.0dB[mic];[0:a:2]volume=-1.0dB[discord];[0:a:0]volume=-6.0dB[game];[mic][discord][game]amix=inputs=3:weights='1 1 1':dropout_transition=2:normalize=0[mixed];[mixed]loudnorm=I=-14[out]",
@@ -146,7 +147,41 @@ fn test_append_filter_args() {
     ]
   );
 
-  let mut loudnorm_only = Vec::new();
-  append_filter_args(&mut loudnorm_only, &tracks, None, "loudnorm=I=-14");
-  assert_eq!(loudnorm_only, ["-af", "loudnorm=I=-14"]);
+  let mut mixed_analysis = Vec::new();
+  append_filter_args(
+    &mut mixed_analysis,
+    &tracks,
+    Some(&[-2.0, -1.0, -6.0]),
+    "loudnorm=I=-14",
+    false,
+  );
+  assert_eq!(
+    mixed_analysis,
+    [
+      "-filter_complex",
+      "[0:a:1]volume=-2.0dB[mic];[0:a:2]volume=-1.0dB[discord];[0:a:0]volume=-6.0dB[game];[mic][discord][game]amix=inputs=3:weights='1 1 1':dropout_transition=2:normalize=0[mixed];[mixed]loudnorm=I=-14[out]",
+      "-map",
+      "[out]",
+    ]
+  );
+
+  let mut loudnorm_encode = Vec::new();
+  append_filter_args(
+    &mut loudnorm_encode,
+    &tracks,
+    None,
+    "loudnorm=I=-14",
+    true,
+  );
+  assert_eq!(loudnorm_encode, ["-af", "loudnorm=I=-14"]);
+
+  let mut loudnorm_analysis = Vec::new();
+  append_filter_args(
+    &mut loudnorm_analysis,
+    &tracks,
+    None,
+    "loudnorm=I=-14",
+    false,
+  );
+  assert_eq!(loudnorm_analysis, ["-vn", "-af", "loudnorm=I=-14"]);
 }

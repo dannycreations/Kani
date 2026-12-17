@@ -1,9 +1,12 @@
-use std::{collections::HashSet, fs, path::PathBuf, sync::Arc};
+use std::{fs, path::PathBuf, sync::Arc};
 
 use anyhow::{anyhow, bail, Context, Result};
 use clap::Parser;
 
-use crate::ffmpeg::{settings::TrackConfig, AudioSettings, Preset};
+use crate::ffmpeg::{
+  settings::{self, TrackConfig},
+  AudioSettings, Preset,
+};
 
 #[cfg(test)]
 #[path = "cli_test.rs"]
@@ -180,10 +183,7 @@ impl Cli {
     } else if let Some(selector) = &self.preset {
       AudioSettings::from_preset(resolve_preset(selector)?)
     } else {
-      let default_preset = Preset::builtins()
-        .first()
-        .ok_or_else(|| anyhow!("no built-in presets configured"))?;
-      AudioSettings::from_preset(default_preset)
+      AudioSettings::from_preset(&Preset::builtins()[0])
     };
 
     if self.single_track {
@@ -191,6 +191,8 @@ impl Cli {
     } else if self.multi_track {
       settings.single_track = false;
     }
+
+    settings.validate()?;
 
     if let Some(order) = &self.track_order {
       apply_track_order(&mut settings.tracks, order)?;
@@ -200,7 +202,6 @@ impl Cli {
       apply_offset_override(&mut settings.tracks, override_entry)?;
     }
 
-    validate_audio_settings(&settings)?;
     Ok(settings)
   }
 }
@@ -216,33 +217,17 @@ fn parse_positive_usize(s: &str) -> std::result::Result<usize, String> {
   Ok(n)
 }
 
-fn validate_offset(db: f32) -> std::result::Result<f32, String> {
+fn parse_offset(s: &str) -> std::result::Result<f32, String> {
+  let db: f32 = s
+    .trim()
+    .parse()
+    .map_err(|_| format!("invalid offset '{s}'"))?;
   if !db.is_finite() || !(-60.0..=0.0).contains(&db) {
     return Err(format!(
       "offset must be a finite number between -60.0 and 0.0 dB (got {db})"
     ));
   }
   Ok(db)
-}
-
-fn validate_track_name(name: &str) -> std::result::Result<(), String> {
-  if name.is_empty() {
-    return Err("track name cannot be empty".to_string());
-  }
-  if !name
-    .chars()
-    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-  {
-    return Err(format!(
-      "track name '{name}' may only contain ASCII letters, digits, '_', or '-'"
-    ));
-  }
-  if matches!(name.to_ascii_lowercase().as_str(), "mixed" | "out") {
-    return Err(format!(
-      "track name '{name}' is reserved for internal ffmpeg filter pads"
-    ));
-  }
-  Ok(())
 }
 
 fn parse_track_arg(s: &str) -> std::result::Result<TrackConfig, String> {
@@ -254,17 +239,13 @@ fn parse_track_arg(s: &str) -> std::result::Result<TrackConfig, String> {
   })?;
 
   let name = name.trim();
-  validate_track_name(name)?;
+  settings::validate_track_name(name)?;
 
   let index: usize = index_str
     .trim()
     .parse()
     .map_err(|_| format!("invalid stream index '{index_str}'"))?;
-  let offset: f32 = offset_str
-    .trim()
-    .parse()
-    .map_err(|_| format!("invalid offset '{offset_str}'"))?;
-  let offset = validate_offset(offset)?;
+  let offset = parse_offset(offset_str)?;
 
   Ok(TrackConfig {
     name: Arc::from(name),
@@ -283,11 +264,7 @@ fn parse_offset_arg(
   if target.is_empty() {
     return Err("track selector before '=' cannot be empty".to_string());
   }
-  let offset: f32 = offset_str
-    .trim()
-    .parse()
-    .map_err(|_| format!("invalid offset '{offset_str}'"))?;
-  let offset = validate_offset(offset)?;
+  let offset = parse_offset(offset_str)?;
 
   Ok(TrackOffsetOverride {
     target: target.to_string(),
@@ -406,29 +383,5 @@ fn apply_offset_override(
       )
     })?;
   tracks[pos].offset = override_entry.offset;
-  Ok(())
-}
-
-fn validate_audio_settings(settings: &AudioSettings) -> Result<()> {
-  if !settings.single_track && settings.tracks.is_empty() {
-    bail!(
-      "multi-track mode requires at least one audio track (use --single-track or configure tracks)"
-    );
-  }
-
-  let mut seen_names = HashSet::with_capacity(settings.tracks.len());
-  let mut seen_indices = HashSet::with_capacity(settings.tracks.len());
-  for track in &settings.tracks {
-    validate_track_name(&track.name).map_err(|e| anyhow!(e))?;
-    if !track.offset.is_finite() {
-      bail!("track '{}' has a non-finite offset", track.name);
-    }
-    if !seen_names.insert(track.name.to_ascii_lowercase()) {
-      bail!("duplicate track name '{}'", track.name);
-    }
-    if !seen_indices.insert(track.index) {
-      bail!("duplicate audio stream index {}", track.index);
-    }
-  }
   Ok(())
 }

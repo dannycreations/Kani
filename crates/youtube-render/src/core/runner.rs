@@ -27,17 +27,12 @@ enum OutputSink {
   Interactive {
     multi: MultiProgress,
     overall: Option<ProgressBar>,
-    verbose: bool,
   },
-  Plain {
-    print_lock: Mutex<()>,
-    verbose: bool,
-    quiet: bool,
-  },
+  Plain(Mutex<()>),
 }
 
 impl OutputSink {
-  fn new(total_items: usize, verbose: bool, quiet: bool) -> Self {
+  fn new(total_items: usize, quiet: bool) -> Self {
     if !quiet && std::io::stderr().is_terminal() {
       let multi = MultiProgress::new();
       let overall = (total_items > 1).then(|| {
@@ -47,38 +42,16 @@ impl OutputSink {
         pb.tick();
         pb
       });
-      Self::Interactive {
-        multi,
-        overall,
-        verbose,
-      }
+      Self::Interactive { multi, overall }
     } else {
-      Self::Plain {
-        print_lock: Mutex::new(()),
-        verbose,
-        quiet,
-      }
-    }
-  }
-
-  fn is_verbose(&self) -> bool {
-    match self {
-      Self::Interactive { verbose, .. } => *verbose,
-      Self::Plain { verbose, quiet, .. } => *verbose && !*quiet,
-    }
-  }
-
-  fn is_quiet(&self) -> bool {
-    match self {
-      Self::Interactive { .. } => false,
-      Self::Plain { quiet, .. } => *quiet,
+      Self::Plain(Mutex::new(()))
     }
   }
 
   fn with_stderr(&self, f: impl FnOnce()) {
     match self {
       Self::Interactive { multi, .. } => multi.suspend(f),
-      Self::Plain { print_lock, .. } => {
+      Self::Plain(print_lock) => {
         let _guard = print_lock.lock().unwrap();
         f();
       }
@@ -91,7 +64,7 @@ impl OutputSink {
     total: usize,
     short_name: &str,
   ) -> Option<ProgressBar> {
-    let Self::Interactive { multi, overall, .. } = self else {
+    let Self::Interactive { multi, overall } = self else {
       return None;
     };
     let pb = match overall {
@@ -123,7 +96,7 @@ impl OutputSink {
   }
 }
 
-pub(super) fn job_bar_style() -> ProgressStyle {
+fn job_bar_style() -> ProgressStyle {
   ProgressStyle::with_template(
     "{prefix:.cyan.bold} [{bar:28.cyan/blue}] {percent:>3}% | {msg}",
   )
@@ -131,7 +104,7 @@ pub(super) fn job_bar_style() -> ProgressStyle {
   .progress_chars("=> ")
 }
 
-pub(super) fn overall_bar_style() -> ProgressStyle {
+fn overall_bar_style() -> ProgressStyle {
   ProgressStyle::with_template(
     "{prefix:.bold} [{bar:30.green/white}] {pos}/{len} ({elapsed_precise})",
   )
@@ -342,20 +315,17 @@ fn run_job(
   state: &Mutex<AppState>,
   settings: &RenderSettings,
   job: ClaimedJob,
-  fail_fast: bool,
+  cli: &Cli,
   sink: &OutputSink,
 ) {
   let short_name = display_filename(&job.input_path);
-  let verbose = sink.is_verbose();
-  let quiet = sink.is_quiet();
   let logs = Mutex::new(Vec::new());
-  let mut pb = None;
 
   let result = if job.process.is_cancelled() {
     None
   } else {
-    pb = sink.create_job_bar(job.index, job.total, short_name);
-    if pb.is_none() && !quiet {
+    let pb = sink.create_job_bar(job.index, job.total, short_name);
+    if pb.is_none() && !cli.quiet {
       sink.with_stderr(|| {
         eprintln!(
           "[{}/{}] Starting: {} -> {}",
@@ -367,7 +337,7 @@ fn run_job(
       });
     }
 
-    Some(job.process.execute(
+    let exec_result = job.process.execute(
       &job.input_path,
       &job.output_path,
       settings,
@@ -376,7 +346,7 @@ fn run_job(
           if let Some(pb) = &pb {
             pb.set_position(0);
             pb.set_message(step.name().to_string());
-          } else if !quiet {
+          } else if !cli.quiet {
             sink.with_stderr(|| {
               eprintln!("[{short_name}] Step: {}", step.name());
             });
@@ -398,7 +368,7 @@ fn run_job(
           }
         }
         JobProgress::Log(line) => {
-          if verbose {
+          if cli.verbose {
             sink.with_stderr(|| {
               if job.total > 1 {
                 eprintln!("[{short_name}] {line}");
@@ -411,12 +381,14 @@ fn run_job(
           }
         }
       },
-    ))
+    );
+
+    if let Some(pb) = pb {
+      pb.finish_and_clear();
+    }
+    Some(exec_result)
   };
 
-  if let Some(pb) = pb {
-    pb.finish_and_clear();
-  }
   sink.advance_overall();
 
   let (succeeded, err_msg) = match result {
@@ -429,12 +401,12 @@ fn run_job(
     job.index,
     succeeded,
     job.process.is_cancelled(),
-    fail_fast,
+    cli.fail_fast,
   );
 
   match outcome {
     JobFinish::Completed => {
-      if !quiet {
+      if !cli.quiet {
         sink.with_stderr(|| {
           eprintln!(
             "Done [{}/{}]: {} -> {}",
@@ -462,7 +434,7 @@ fn run_job(
       });
     }
     JobFinish::Cancelled => {
-      if !quiet {
+      if !cli.quiet {
         sink.with_stderr(|| {
           eprintln!(
             "Cancelled [{}/{}]: {short_name}",
@@ -475,11 +447,7 @@ fn run_job(
   }
 }
 
-pub fn run(
-  cli: Cli,
-  state: Arc<Mutex<AppState>>,
-  interrupted: Arc<AtomicBool>,
-) -> u8 {
+pub fn run(cli: Cli, state: &Mutex<AppState>, interrupted: &AtomicBool) -> u8 {
   if cli.list_presets {
     list_presets(cli.quiet);
     return 0;
@@ -525,9 +493,9 @@ pub fn run(
 
   let settings = RenderSettings {
     audio: audio_settings,
-    ffmpeg_path: Arc::from(cli.ffmpeg.as_str()),
+    ffmpeg_path: cli.ffmpeg.clone(),
   };
-  let sink = OutputSink::new(total_items, cli.verbose, cli.quiet);
+  let sink = OutputSink::new(total_items, cli.quiet);
 
   let started = Instant::now();
   thread::scope(|scope| {
@@ -536,7 +504,7 @@ pub fn run(
         let Some(job) = state.lock().unwrap().claim_next_pending() else {
           break;
         };
-        run_job(&state, &settings, job, cli.fail_fast, &sink);
+        run_job(state, &settings, job, &cli, &sink);
       });
     }
   });
@@ -588,5 +556,16 @@ pub fn run(
     1
   } else {
     0
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::{job_bar_style, overall_bar_style};
+
+  #[test]
+  fn progress_bar_styles_construct_cleanly() {
+    let _ = job_bar_style();
+    let _ = overall_bar_style();
   }
 }

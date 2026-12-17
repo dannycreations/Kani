@@ -42,7 +42,7 @@ fn build_mix_filter_complex(
   let mut inputs = String::new();
   let mut filter_parts = Vec::with_capacity(tracks.len());
   for (i, track) in tracks.iter().enumerate() {
-    let label = track.name.to_lowercase();
+    let label = track.name.to_ascii_lowercase();
     let vol = volumes.get(i).copied().unwrap_or(0.0);
     filter_parts
       .push(format!("[0:a:{}]volume={vol:.1}dB[{label}]", track.index));
@@ -62,17 +62,23 @@ pub fn append_filter_args(
   tracks: &[TrackConfig],
   volumes: Option<&[f32]>,
   audio_filter: &str,
+  include_video: bool,
 ) {
   match volumes {
     Some(vols) => {
       args.push("-filter_complex".to_string());
       args.push(build_mix_filter_complex(tracks, vols, audio_filter));
-      args.push("-map".to_string());
-      args.push("0:v:0".to_string());
+      if include_video {
+        args.push("-map".to_string());
+        args.push("0:v:0".to_string());
+      }
       args.push("-map".to_string());
       args.push("[out]".to_string());
     }
     None => {
+      if !include_video {
+        args.push("-vn".to_string());
+      }
       args.push("-af".to_string());
       args.push(audio_filter.to_string());
     }

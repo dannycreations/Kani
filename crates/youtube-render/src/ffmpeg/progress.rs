@@ -4,7 +4,7 @@ use std::sync::Arc;
 #[path = "progress_test.rs"]
 mod progress_test;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub struct LoudnormResult {
   pub input_i: f32,
   pub input_lra: f32,
@@ -170,11 +170,17 @@ impl ProgressInfo {
       false
     } else if let Some(val) = line.strip_prefix("out_time=") {
       let trimmed = val.trim();
-      let formatted_time = trimmed.split_once('.').map_or(trimmed, |(t, _)| t);
-      self.out_time = Some(Arc::from(formatted_time));
+      if !trimmed.is_empty() && trimmed != "N/A" {
+        let formatted_time =
+          trimmed.split_once('.').map_or(trimmed, |(t, _)| t);
+        self.out_time = Some(Arc::from(formatted_time));
+      }
       false
     } else if let Some(val) = line.strip_prefix("speed=") {
-      self.speed = Some(Arc::from(val.trim()));
+      let trimmed = val.trim();
+      if !trimmed.is_empty() && trimmed != "N/A" {
+        self.speed = Some(Arc::from(trimmed));
+      }
       false
     } else {
       line.starts_with("progress=")
