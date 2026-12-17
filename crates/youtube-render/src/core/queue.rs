@@ -1,27 +1,23 @@
 use std::{
+  ffi::OsStr,
   mem,
-  path::{Path, PathBuf},
+  path::{Component, Path, PathBuf},
   sync::{Arc, Mutex},
   thread,
 };
 
 use crate::ffmpeg::{
-  AudioSettings, JobProgress, Preset, RenderProcess, RenderSettings,
+  AudioSettings, JobProgress, RenderProcess, RenderSettings,
 };
 
 #[cfg(test)]
 #[path = "queue_test.rs"]
 mod queue_test;
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum QueueItemStatus {
   Pending,
-  Processing {
-    step: &'static str,
-    percent: f32,
-    speed: Option<Arc<str>>,
-    time_str: Option<Arc<str>>,
-  },
+  Processing,
   Completed,
   Failed(Arc<str>),
   Cancelled,
@@ -31,24 +27,97 @@ impl QueueItemStatus {
   pub fn is_pending(&self) -> bool {
     matches!(self, Self::Pending)
   }
-
-  pub fn is_finished(&self) -> bool {
-    matches!(self, Self::Completed | Self::Failed(_) | Self::Cancelled)
-  }
 }
 
-fn compute_output_path(input_path: &str, queue: &[QueueItem]) -> String {
-  let mut candidate = PathBuf::from(input_path);
+#[derive(Debug, Clone)]
+pub enum QueueEventKind {
+  JobStarted,
+  Progress(JobProgress),
+  JobCancelled,
+}
+
+#[derive(Debug, Clone)]
+pub struct JobEvent {
+  pub id: usize,
+  pub item_index: usize,
+  pub total_items: usize,
+  pub input_path: Arc<str>,
+  pub output_path: Arc<str>,
+  pub kind: QueueEventKind,
+}
+
+fn normalize_lexical(path: &Path) -> PathBuf {
+  let mut out = PathBuf::new();
+  for comp in path.components() {
+    match comp {
+      Component::CurDir => {}
+      Component::ParentDir => {
+        if !out.pop() {
+          out.push(comp);
+        }
+      }
+      _ => out.push(comp),
+    }
+  }
+  out
+}
+
+pub fn is_same_path(a: &Path, b: &Path) -> bool {
+  if normalize_lexical(a) == normalize_lexical(b) {
+    return true;
+  }
+  if let (Ok(ca), Ok(cb)) = (a.canonicalize(), b.canonicalize()) {
+    return ca == cb;
+  }
+  if let (Some(ap), Some(af), Some(bp), Some(bf)) =
+    (a.parent(), a.file_name(), b.parent(), b.file_name())
+  {
+    let ap = if ap.as_os_str().is_empty() {
+      Path::new(".")
+    } else {
+      ap
+    };
+    let bp = if bp.as_os_str().is_empty() {
+      Path::new(".")
+    } else {
+      bp
+    };
+    if let (Ok(cap), Ok(cbp)) = (ap.canonicalize(), bp.canonicalize()) {
+      return cap.join(af) == cbp.join(bf);
+    }
+  }
+  false
+}
+
+fn compute_output_path_for(
+  input_path: &str,
+  output_dir: Option<&Path>,
+  overwrite: bool,
+  queue: &[QueueItem],
+) -> String {
+  let input = Path::new(input_path);
+  let mut candidate = match output_dir {
+    Some(dir) => {
+      let name = input
+        .file_name()
+        .unwrap_or_else(|| OsStr::new("output.mp4"));
+      dir.join(name)
+    }
+    None => input.to_path_buf(),
+  };
   candidate.set_extension("mp4");
 
-  let taken = |path: &str| {
-    Path::new(path).exists()
-      || queue.iter().any(|item| &*item.output_path == path)
+  let taken = |path: &Path| {
+    let path_str = path.to_string_lossy();
+    is_same_path(input, path)
+      || (!overwrite && path.exists())
+      || queue
+        .iter()
+        .any(|item| &*item.output_path == path_str.as_ref())
   };
 
-  let first = candidate.to_string_lossy().into_owned();
-  if !taken(&first) {
-    return first;
+  if !taken(&candidate) {
+    return candidate.to_string_lossy().into_owned();
   }
 
   let parent = candidate.parent().unwrap_or_else(|| Path::new(""));
@@ -57,12 +126,9 @@ fn compute_output_path(input_path: &str, queue: &[QueueItem]) -> String {
     .and_then(|s| s.to_str())
     .unwrap_or("output");
   for suffix in 1.. {
-    let next = parent
-      .join(format!("{stem}_{suffix}.mp4"))
-      .to_string_lossy()
-      .into_owned();
+    let next = parent.join(format!("{stem}_{suffix}.mp4"));
     if !taken(&next) {
-      return next;
+      return next.to_string_lossy().into_owned();
     }
   }
   unreachable!()
@@ -120,124 +186,119 @@ impl AppState {
     self.queue.iter().any(|item| item.status.is_pending())
   }
 
-  pub fn add_file(&mut self, path: String) {
-    let output_path = compute_output_path(&path, &self.queue);
+  pub fn compute_output_path(
+    &self,
+    input_path: &str,
+    output_dir: Option<&Path>,
+    overwrite: bool,
+  ) -> String {
+    compute_output_path_for(input_path, output_dir, overwrite, &self.queue)
+  }
+
+  pub fn add_job(
+    &mut self,
+    input_path: String,
+    output_path: String,
+    settings: AudioSettings,
+  ) -> usize {
+    let id = self.next_id;
     self.queue.push(QueueItem {
-      id: self.next_id,
-      input_path: Arc::from(path),
+      id,
+      input_path: Arc::from(input_path),
       output_path: Arc::from(output_path),
-      settings: AudioSettings::from_preset(&Preset::builtins()[0]),
+      settings,
       status: QueueItemStatus::Pending,
       logs: Vec::new(),
     });
     self.next_id += 1;
+    id
   }
 
-  pub fn remove_item(&mut self, id: usize) {
-    if let Some(pos) = self.active_processes.iter().position(|(j, _)| *j == id)
-    {
-      let (_, proc) = self.active_processes.remove(pos);
-      proc.cancel();
-    }
-    self.queue.retain(|item| item.id != id);
+  #[cfg(test)]
+  pub fn add_file(&mut self, path: String) -> usize {
+    let output_path = self.compute_output_path(&path, None, false);
+    self.add_job(
+      path,
+      output_path,
+      AudioSettings::from_preset(&crate::ffmpeg::Preset::builtins()[0]),
+    )
   }
 
-  pub fn stop(&mut self) {
+  pub fn cancel_running_jobs(&mut self) -> Vec<Arc<RenderProcess>> {
     self.is_running = false;
     let active = mem::take(&mut self.active_processes);
+    let mut processes = Vec::with_capacity(active.len());
     for (job_id, proc) in active {
-      proc.cancel();
       if let Some(item) = self.item_mut(job_id) {
         item.status = QueueItemStatus::Cancelled;
         item.logs.push(Arc::from("Processing stopped by user."));
       }
+      processes.push(proc);
     }
+    processes
   }
 
-  pub fn clear_completed(&mut self) {
-    self.queue.retain(|item| !item.status.is_finished());
-  }
-
-  pub fn clear_all(&mut self) {
-    self.stop();
-    self.queue.clear();
-    self.next_id = 1;
-  }
-
-  pub fn move_item(&mut self, id: usize, offset: isize) {
-    let Some(from) = self.queue.iter().position(|item| item.id == id) else {
-      return;
-    };
-    let to = from as isize + offset;
-    if to < 0 || to as usize >= self.queue.len() {
-      return;
-    }
-    let to = to as usize;
-
-    if self.queue[from].status.is_pending()
-      && self.queue[to].status.is_pending()
-    {
-      self.queue.swap(from, to);
-    }
-  }
-
-  pub fn start(state: &Arc<Mutex<AppState>>) {
-    {
-      let mut state = state.lock().unwrap();
-      if state.is_running || !state.has_pending() {
+  pub fn run(
+    state: &Arc<Mutex<AppState>>,
+    fail_fast: bool,
+    on_event: &(dyn Fn(JobEvent) + Send + Sync),
+  ) {
+    let worker_count = {
+      let mut guard = state.lock().unwrap();
+      if guard.is_running || !guard.has_pending() {
         return;
       }
-      state.is_running = true;
-    }
-
-    Self::pump_queue(state);
-  }
-
-  fn pump_queue(state: &Arc<Mutex<AppState>>) {
-    loop {
-      let job = {
-        let mut state = state.lock().unwrap();
-        if !state.is_running {
-          return;
-        }
-        let max_jobs = if state.enable_parallel {
-          state.parallel_jobs.max(1)
-        } else {
-          1
-        };
-        if state.active_processes.len() >= max_jobs {
-          return;
-        }
-        match state.claim_next_pending() {
-          Some(job) => job,
-          None => return,
-        }
+      guard.is_running = true;
+      let max_jobs = if guard.enable_parallel {
+        guard.parallel_jobs.max(1)
+      } else {
+        1
       };
+      let pending_count = guard
+        .queue
+        .iter()
+        .filter(|item| item.status.is_pending())
+        .count();
+      max_jobs.min(pending_count)
+    };
 
-      // The state lock is released before spawning so the new worker can report
-      // progress right away.
-      let job_state = Arc::clone(state);
-      thread::spawn(move || Self::run_job(job_state, job));
-    }
+    thread::scope(|scope| {
+      for _ in 0..worker_count {
+        scope.spawn(|| loop {
+          let job = {
+            let mut guard = state.lock().unwrap();
+            if !guard.is_running {
+              break;
+            }
+            match guard.claim_next_pending() {
+              Some(job) => job,
+              None => break,
+            }
+          };
+
+          Self::run_job(state, job, fail_fast, on_event);
+        });
+      }
+    });
+
+    state.lock().unwrap().is_running = false;
   }
 
   fn claim_next_pending(&mut self) -> Option<Job> {
+    let total_items = self.queue.len();
     let pos = self
       .queue
       .iter()
       .position(|item| item.status.is_pending())?;
     let item = &mut self.queue[pos];
 
-    item.status = QueueItemStatus::Processing {
-      step: "Starting...",
-      percent: 0.0,
-      speed: None,
-      time_str: None,
-    };
+    item.status = QueueItemStatus::Processing;
     item.logs.clear();
 
     let job = Job {
       id: item.id,
+      item_index: pos,
+      total_items,
       process: Arc::new(RenderProcess::new()),
       input_path: Arc::clone(&item.input_path),
       output_path: Arc::clone(&item.output_path),
@@ -252,47 +313,114 @@ impl AppState {
     Some(job)
   }
 
-  fn run_job(state: Arc<Mutex<AppState>>, job: Job) {
+  fn run_job(
+    state: &Arc<Mutex<AppState>>,
+    job: Job,
+    fail_fast: bool,
+    on_event: &(dyn Fn(JobEvent) + Send + Sync),
+  ) {
     let Job {
       id,
+      item_index,
+      total_items,
       process,
       input_path,
       output_path,
       settings,
     } = job;
 
-    // Progress and failures are applied directly through the callback.
-    let _ =
-      process.execute(&input_path, &output_path, &settings, &|progress| {
-        let mut state = state.lock().unwrap();
-        if state.is_running && state.is_job_active(id) {
-          if let Some(item) = state.item_mut(id) {
-            item.apply_progress(progress);
-          }
-        }
+    let still_active = {
+      let guard = state.lock().unwrap();
+      guard.is_running && guard.is_job_active(id)
+    };
+
+    if still_active {
+      on_event(JobEvent {
+        id,
+        item_index,
+        total_items,
+        input_path: Arc::clone(&input_path),
+        output_path: Arc::clone(&output_path),
+        kind: QueueEventKind::JobStarted,
       });
 
-    {
-      let mut state = state.lock().unwrap();
-      state.active_processes.retain(|(job_id, _)| *job_id != id);
-      if let Some(item) = state.item_mut(id) {
-        if let QueueItemStatus::Processing { .. } = item.status {
-          item.status = QueueItemStatus::Cancelled;
-          item.logs.push(Arc::from("Job cancelled or stopped."));
-        }
-      }
+      let _ =
+        process.execute(&input_path, &output_path, &settings, &|progress| {
+          let is_failure = matches!(progress, JobProgress::Failed(_));
+          let (should_emit, to_cancel) = {
+            let mut guard = state.lock().unwrap();
+            if guard.is_running && guard.is_job_active(id) {
+              if let Some(item) = guard.item_mut(id) {
+                item.apply_progress(progress.clone());
+              }
+              if is_failure {
+                guard.active_processes.retain(|(job_id, _)| *job_id != id);
+                let cancelled = if fail_fast {
+                  guard.cancel_running_jobs()
+                } else {
+                  Vec::new()
+                };
+                (true, cancelled)
+              } else {
+                (true, Vec::new())
+              }
+            } else {
+              (false, Vec::new())
+            }
+          };
 
-      if !state.has_pending() && state.active_processes.is_empty() {
-        state.is_running = false;
-      }
+          for proc in to_cancel {
+            proc.cancel();
+          }
+
+          if should_emit {
+            on_event(JobEvent {
+              id,
+              item_index,
+              total_items,
+              input_path: Arc::clone(&input_path),
+              output_path: Arc::clone(&output_path),
+              kind: QueueEventKind::Progress(progress),
+            });
+          }
+        });
     }
 
-    Self::pump_queue(&state);
+    let was_cancelled = {
+      let mut guard = state.lock().unwrap();
+      guard.active_processes.retain(|(job_id, _)| *job_id != id);
+      if let Some(item) = guard.item_mut(id) {
+        match item.status {
+          QueueItemStatus::Processing => {
+            item.status = QueueItemStatus::Cancelled;
+            item.logs.push(Arc::from("Job cancelled or stopped."));
+            true
+          }
+          QueueItemStatus::Cancelled => true,
+          _ => false,
+        }
+      } else {
+        false
+      }
+    };
+
+    if was_cancelled {
+      on_event(JobEvent {
+        id,
+        item_index,
+        total_items,
+        input_path,
+        output_path,
+        kind: QueueEventKind::JobCancelled,
+      });
+    }
   }
 }
 
 struct Job {
   id: usize,
+  item_index: usize,
+  total_items: usize,
   process: Arc<RenderProcess>,
   input_path: Arc<str>,
   output_path: Arc<str>,
@@ -302,28 +430,10 @@ struct Job {
 impl QueueItem {
   fn apply_progress(&mut self, progress: JobProgress) {
     match progress {
-      JobProgress::Starting(step) => {
-        self.status = QueueItemStatus::Processing {
-          step: step.name(),
-          percent: 0.0,
-          speed: None,
-          time_str: None,
-        };
+      JobProgress::Starting(_) | JobProgress::Progress { .. } => {
+        self.status = QueueItemStatus::Processing;
       }
       JobProgress::Log(line) => self.logs.push(line),
-      JobProgress::Progress {
-        step,
-        percent,
-        speed,
-        time_str,
-      } => {
-        self.status = QueueItemStatus::Processing {
-          step: step.name(),
-          percent,
-          speed,
-          time_str,
-        };
-      }
       JobProgress::Completed => self.status = QueueItemStatus::Completed,
       JobProgress::Failed(error) => {
         self.status = QueueItemStatus::Failed(error);
